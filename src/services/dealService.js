@@ -274,6 +274,25 @@ export class DealService {
 
       await conn.commit();
 
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== creatorBusinessId);
+        const recipientPhone = targetPhone || otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: You have been invited to deal "${title.trim()}" (Ref: ${referenceNo}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Creation SMS Notice Error]:', smsErr.message);
+      }
+
 
 
 
@@ -721,6 +740,8 @@ export class DealService {
       };
     });
 
+    const reputation = await DealService.getBusinessReputation(deal.creator_business_id);
+
     return {
       deal: {
         id: deal.id,
@@ -740,7 +761,8 @@ export class DealService {
         verification_status: deal.creator_verification_status,
         is_bank_verified: Boolean(deal.creator_is_bank_verified),
         is_biometric_verified: Boolean(deal.creator_is_biometric_verified),
-        tier: deal.creator_business_tier || 'tier_1'
+        tier: deal.creator_business_tier || 'tier_1',
+        reputation
       },
       counterparty: deal.counterparty_business_name ? {
         id: deal.counterparty_business_id,
@@ -818,6 +840,25 @@ export class DealService {
       );
 
       await conn.commit();
+
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: An amendment (v${nextVersionNumber}) was proposed for deal "${deal.title}" (Ref: ${deal.reference_no}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Amendment SMS Notice Error]:', smsErr.message);
+      }
 
 
 
@@ -1017,6 +1058,27 @@ export class DealService {
 
       await conn.commit();
 
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = dealStatus === 'active'
+            ? `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now signed by both parties and active! View: https://www.univaswatchdog.com/deals/${dealId}`
+            : `Watchdog: Your partner has signed deal "${deal.title}" (Ref: ${deal.reference_no}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Acceptance SMS Notice Error]:', smsErr.message);
+      }
+
 
 
 
@@ -1179,9 +1241,28 @@ export class DealService {
 
       await conn.commit();
 
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now signed and active! View: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Simulation SMS Notice Error]:', smsErr.message);
+      }
 
 
-      return { dealId, status: 'active', message: 'Partner invite simulated acceptance completed. Escrow active.' };
+
+      return { dealId, status: 'active', message: 'Partner invite simulated acceptance completed. Deal active.' };
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -1245,6 +1326,25 @@ export class DealService {
       );
 
       await conn.commit();
+
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: You have been invited to sign deal "${deal.title}" (Ref: ${deal.reference_no}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Invitation SMS Notice Error]:', smsErr.message);
+      }
 
 
 
@@ -1336,6 +1436,25 @@ export class DealService {
       );
 
       await conn.commit();
+
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: Partner accepted the invitation for deal "${deal.title}" (Ref: ${deal.reference_no})! View: https://www.univaswatchdog.com/deals/${invite.deal_id}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Invitation Acceptance SMS Notice Error]:', smsErr.message);
+      }
 
 
 
@@ -1494,6 +1613,29 @@ export class DealService {
 
       await conn.commit();
 
+      // Automated Milestone Notification via SMS
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = targetStatus === 'completed'
+            ? `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now marked completed! View your deal certificate: https://www.univaswatchdog.com/deals/${dealId}`
+            : (targetStatus === 'active'
+                ? `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now signed and active! View: https://www.univaswatchdog.com/deals/${dealId}`
+                : `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) status changed to "${targetStatus}". View: https://www.univaswatchdog.com/deals/${dealId}`);
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Deal Status SMS Notice Error]:', smsErr.message);
+      }
+
       if (targetStatus === 'completed') {
         try {
           if (deal.creator_business_id) {
@@ -1621,6 +1763,121 @@ export class DealService {
         total_deals: totalDeals
       },
       recent_activities: parsedActivities
+    };
+  }
+
+  /**
+   * Submit 1-5 star review for a completed deal
+   */
+  static async createReview({ dealId, reviewerBusinessId, reviewerUserId, rating, comment }) {
+    if (!rating || rating < 1 || rating > 5) {
+      throw new AppError('Rating must be between 1 and 5 stars', 400, 'INVALID_RATING');
+    }
+
+    const [deals] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
+    if (deals.length === 0) {
+      throw new AppError('Deal not found', 404, 'DEAL_NOT_FOUND');
+    }
+    const deal = deals[0];
+    if (deal.status !== 'completed') {
+      throw new AppError('Reviews can only be submitted for completed deals', 400, 'DEAL_NOT_COMPLETED');
+    }
+
+    const isCreator = deal.creator_business_id === reviewerBusinessId;
+    const isCounterparty = deal.counterparty_business_id === reviewerBusinessId;
+    if (!isCreator && !isCounterparty) {
+      throw new AppError('Only deal participants can submit a review', 403, 'FORBIDDEN');
+    }
+
+    const revieweeBusinessId = isCreator ? deal.counterparty_business_id : deal.creator_business_id;
+    if (!revieweeBusinessId) {
+      throw new AppError('Counterparty business record not resolved', 400, 'INVALID_REVIEWEE');
+    }
+
+    const reviewId = crypto.randomUUID();
+    try {
+      await pool.query(
+        `INSERT INTO deal_reviews (id, deal_id, reviewer_business_id, reviewee_business_id, rating, comment, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, NOW())`,
+        [reviewId, dealId, reviewerBusinessId, revieweeBusinessId, Math.round(rating), comment ? comment.trim() : null]
+      );
+    } catch (err) {
+      if (err.code === 'ER_DUP_ENTRY') {
+        throw new AppError('You have already submitted a review for this deal', 400, 'ALREADY_REVIEWED');
+      }
+      throw err;
+    }
+
+    // Log Activity
+    await ActivityService.logEvent(
+      dealId,
+      reviewerUserId,
+      reviewerBusinessId,
+      'deal.reviewed',
+      {
+        review_id: reviewId,
+        rating: Math.round(rating),
+        reviewee_business_id: revieweeBusinessId
+      }
+    );
+
+    return {
+      id: reviewId,
+      deal_id: dealId,
+      rating: Math.round(rating),
+      comment: comment ? comment.trim() : null,
+      created_at: new Date().toISOString()
+    };
+  }
+
+  /**
+   * Get all reviews submitted for a deal
+   */
+  static async getDealReviews(dealId, callerBusinessId) {
+    const [rows] = await pool.query(
+      `SELECT r.id, r.deal_id, r.reviewer_business_id, r.reviewee_business_id, r.rating, r.comment, r.created_at,
+              b1.name AS reviewer_name, b2.name AS reviewee_name
+       FROM deal_reviews r
+       LEFT JOIN businesses b1 ON r.reviewer_business_id = b1.id
+       LEFT JOIN businesses b2 ON r.reviewee_business_id = b2.id
+       WHERE r.deal_id = ?
+       ORDER BY r.created_at ASC`,
+      [dealId]
+    );
+
+    const hasCallerReviewed = rows.some(r => r.reviewer_business_id === callerBusinessId);
+    return {
+      reviews: rows,
+      has_reviewed: hasCallerReviewed
+    };
+  }
+
+  /**
+   * Fetch cumulative reputation statistics for a business
+   */
+  static async getBusinessReputation(businessId) {
+    const [reviewStats] = await pool.query(
+      `SELECT COUNT(*) AS total_reviews, AVG(rating) AS average_rating
+       FROM deal_reviews
+       WHERE reviewee_business_id = ?`,
+      [businessId]
+    );
+
+    const [completedStats] = await pool.query(
+      `SELECT COUNT(*) AS completed_deals
+       FROM deals
+       WHERE (creator_business_id = ? OR counterparty_business_id = ?) AND status = 'completed'`,
+      [businessId, businessId]
+    );
+
+    const totalReviews = Number(reviewStats[0]?.total_reviews || 0);
+    const avgRating = totalReviews > 0 ? Number(parseFloat(reviewStats[0]?.average_rating).toFixed(1)) : null;
+    const completedDeals = Number(completedStats[0]?.completed_deals || 0);
+
+    return {
+      total_reviews: totalReviews,
+      average_rating: avgRating,
+      completed_deals: completedDeals
     };
   }
 }

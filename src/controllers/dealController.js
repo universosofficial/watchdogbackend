@@ -302,3 +302,38 @@ export async function getDashboardSummary(req, res, next) {
     next(error);
   }
 }
+
+/**
+ * POST /api/v1/deals/:dealId/reviews
+ * Submit a 1-5 star review for a completed deal
+ */
+export async function createDealReview(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const { rating, comment } = req.body;
+    const result = await DealService.createReview({
+      dealId,
+      reviewerBusinessId: req.businessId,
+      reviewerUserId: req.userId,
+      rating: Number(rating),
+      comment
+    });
+    return sendSuccess(res, result, 201);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/v1/deals/:dealId/reviews
+ * Get reviews for a deal
+ */
+export async function getDealReviews(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const result = await DealService.getDealReviews(dealId, req.businessId);
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}

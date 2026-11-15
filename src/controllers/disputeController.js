@@ -25,7 +25,8 @@ export async function openDispute(req, res, next) {
 export async function respondToDispute(req, res, next) {
   try {
     const { dealId, disputeId } = req.params;
-    const { response_text, proposed_terms } = req.body;
+    const response_text = req.body.response_text || req.body.response_notes || req.body.response || req.body.responseText;
+    const proposed_terms = req.body.proposed_terms || req.body.counter_proposals || req.body.proposedTerms;
 
     const result = await DisputeService.respondToDispute({
       dealId,

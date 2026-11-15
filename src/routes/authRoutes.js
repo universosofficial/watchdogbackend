@@ -14,6 +14,8 @@ import {
   verifyPhoneRegistration,
   forgotPasswordRequestOtp,
   forgotPasswordReset,
+  changePassword,
+  deleteAccount,
   logout
 } from '../controllers/authController.js';
 import { authenticate } from '../middleware/auth.js';
@@ -42,6 +44,8 @@ router.get('/me', authenticate, getCurrentUser);
 router.put('/me', authenticate, updateUserProfile);
 router.post('/avatar', authenticate, avatarUpload.single('avatar'), uploadUserAvatar);
 router.delete('/avatar', authenticate, removeUserAvatar);
+router.post('/change-password', authenticate, changePassword);
+router.post('/delete-account', authenticate, deleteAccount);
 router.post('/switch-persona', authenticate, switchPersona);
 router.post('/switch-business', authenticate, switchBusiness);
 router.post('/logout', logout);

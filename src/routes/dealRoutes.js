@@ -13,7 +13,9 @@ import {
   getDealActivity,
   completeDeal,
   transitionDealStatus,
-  getDashboardSummary
+  getDashboardSummary,
+  createDealReview,
+  getDealReviews
 } from '../controllers/dealController.js';
 import {
   createObligation,
@@ -114,5 +116,9 @@ router.get('/:dealId/disputes', requireDealAccess, listDisputes);
 router.get('/:dealId/disputes/:disputeId', requireDealAccess, getDispute);
 router.post('/:dealId/disputes/:disputeId/response', requireDealAccess, respondToDispute);
 router.post('/:dealId/disputes/:disputeId/resolve', requireDealAccess, resolveDispute);
+
+// 8. Deal Reviews & Reputation Engine
+router.post('/:dealId/reviews', requireDealAccess, idempotency(), createDealReview);
+router.get('/:dealId/reviews', requireDealAccess, getDealReviews);
 
 export default router;

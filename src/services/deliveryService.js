@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import pool, { getConnection } from '../config/db.js';
 import { AppError } from '../utils/response.js';
 import ActivityService from './activityService.js';
+import SmsService from './integrations/smsService.js';
 
 export const DELIVERY_STATUSES = [
   'dispatched',
@@ -74,6 +75,24 @@ export class DeliveryService {
       );
 
       await conn.commit();
+
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deals[0].creator_business_id, deals[0].counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deals[0].invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: Delivery dispatched for deal "${deals[0].title}" (Ref: ${deals[0].reference_no}, Tracking: ${deliveryReference.trim()}). Track/confirm: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Delivery Dispatch SMS Error]:', smsErr.message);
+      }
 
       return {
         id: deliveryId,
@@ -151,6 +170,29 @@ export class DeliveryService {
       );
 
       await conn.commit();
+
+      try {
+        const [dealRows] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
+        if (dealRows.length > 0) {
+          const d = dealRows[0];
+          const [bizUsers] = await pool.query(
+            `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+             LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+             LEFT JOIN users u ON bm.user_id = u.id
+             WHERE b.id IN (?, ?)`,
+            [d.creator_business_id, d.counterparty_business_id]
+          );
+          const otherParty = bizUsers.find(b => b.business_id !== businessId);
+          const recipientPhone = otherParty?.phone || d.invited_phone;
+          if (recipientPhone) {
+            const statusLabel = status === 'confirmed' ? 'confirmed received' : (status === 'acknowledged_with_discrepancy' ? 'flagged with discrepancy' : status);
+            const actionMsg = `Watchdog: Delivery for deal "${d.title}" (Ref: ${d.reference_no}) was ${statusLabel}. View: https://www.univaswatchdog.com/deals/${dealId}`;
+            SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+          }
+        }
+      } catch (smsErr) {
+        console.warn('[Delivery Status SMS Error]:', smsErr.message);
+      }
 
       const [updated] = await pool.query('SELECT * FROM delivery_records WHERE id = ?', [deliveryId]);
       return {

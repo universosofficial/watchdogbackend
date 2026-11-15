@@ -997,3 +997,82 @@ export async function removeUserAvatar(req, res) {
     return sendError(res, 'Failed removing profile photo', 'INTERNAL_ERROR', 500);
   }
 }
+
+/**
+ * POST /api/v1/auth/change-password
+ * Change password for authenticated user
+ */
+export async function changePassword(req, res) {
+  const userId = req.userId;
+  const { current_password, new_password } = req.body;
+
+  if (!current_password || !new_password) {
+    return sendError(res, 'Current password and new password are required', 'MISSING_FIELDS', 400);
+  }
+
+  if (new_password.length < 8) {
+    return sendError(res, 'New password must be at least 8 characters long', 'PASSWORD_TOO_SHORT', 400);
+  }
+
+  try {
+    const [users] = await pool.query('SELECT password_hash FROM users WHERE id = ?', [userId]);
+    if (users.length === 0) {
+      return sendError(res, 'User record not found', 'USER_NOT_FOUND', 404);
+    }
+
+    const isMatch = await bcrypt.compare(current_password, users[0].password_hash);
+    if (!isMatch) {
+      return sendError(res, 'Current password is incorrect', 'INVALID_CREDENTIALS', 400);
+    }
+
+    const newHash = await bcrypt.hash(new_password, 10);
+    await pool.query('UPDATE users SET password_hash = ?, updated_at = NOW() WHERE id = ?', [newHash, userId]);
+
+    return sendSuccess(res, { message: 'Password updated successfully' }, 200);
+  } catch (err) {
+    console.error('[ChangePassword Error]:', err);
+    return sendError(res, 'Failed changing password', 'INTERNAL_ERROR', 500);
+  }
+}
+
+/**
+ * POST /api/v1/auth/delete-account
+ * Deactivate user account with password confirmation
+ */
+export async function deleteAccount(req, res) {
+  const userId = req.userId;
+  const { password } = req.body;
+
+  if (!password) {
+    return sendError(res, 'Password confirmation is required to delete account', 'PASSWORD_REQUIRED', 400);
+  }
+
+  try {
+    const [users] = await pool.query('SELECT password_hash FROM users WHERE id = ?', [userId]);
+    if (users.length === 0) {
+      return sendError(res, 'User record not found', 'USER_NOT_FOUND', 404);
+    }
+
+    const isMatch = await bcrypt.compare(password, users[0].password_hash);
+    if (!isMatch) {
+      return sendError(res, 'Password is incorrect', 'INVALID_CREDENTIALS', 400);
+    }
+
+    const timestamp = Date.now();
+    await pool.query(
+      `UPDATE users 
+       SET is_active = 0, 
+           email = CONCAT(COALESCE(email, 'user'), '_deleted_', ?),
+           phone = CONCAT(COALESCE(phone, 'phone'), '_del_', ?),
+           updated_at = NOW() 
+       WHERE id = ?`,
+      [timestamp, timestamp, userId]
+    );
+
+    res.clearCookie('token');
+    return sendSuccess(res, { message: 'Account deactivated successfully' }, 200);
+  } catch (err) {
+    console.error('[DeleteAccount Error]:', err);
+    return sendError(res, 'Failed deleting account', 'INTERNAL_ERROR', 500);
+  }
+}

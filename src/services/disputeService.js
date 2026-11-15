@@ -3,6 +3,7 @@ import pool, { getConnection } from '../config/db.js';
 import { AppError } from '../utils/response.js';
 import ActivityService from './activityService.js';
 import WebhookService from './webhookService.js';
+import SmsService from './integrations/smsService.js';
 
 export const DISPUTE_STATUSES = [
   'open',
@@ -100,6 +101,24 @@ export class DisputeService {
 
       await conn.commit();
 
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: A dispute was opened on deal "${deal.title}" (Ref: ${deal.reference_no}). Category: ${category.trim()}. Please respond immediately: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Dispute Open SMS Error]:', smsErr.message);
+      }
+
       // Trigger asynchronous webhook
       WebhookService.dispatch('dispute.opened', {
         deal_id: dealId,
@@ -188,6 +207,28 @@ export class DisputeService {
       );
 
       await conn.commit();
+
+      try {
+        const [dealRows] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
+        if (dealRows.length > 0) {
+          const d = dealRows[0];
+          const [bizUsers] = await pool.query(
+            `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+             LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+             LEFT JOIN users u ON bm.user_id = u.id
+             WHERE b.id IN (?, ?)`,
+            [d.creator_business_id, d.counterparty_business_id]
+          );
+          const otherParty = bizUsers.find(b => b.business_id !== businessId);
+          const recipientPhone = otherParty?.phone || d.invited_phone;
+          if (recipientPhone) {
+            const actionMsg = `Watchdog: Counterparty responded to the dispute on deal "${d.title}" (Ref: ${d.reference_no}). Review response: https://www.univaswatchdog.com/deals/${dealId}`;
+            SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+          }
+        }
+      } catch (smsErr) {
+        console.warn('[Dispute Response SMS Error]:', smsErr.message);
+      }
 
       const [updated] = await pool.query('SELECT * FROM disputes WHERE id = ?', [disputeId]);
       return updated[0];
@@ -280,6 +321,24 @@ export class DisputeService {
       );
 
       await conn.commit();
+
+      try {
+        const [bizUsers] = await pool.query(
+          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+           LEFT JOIN users u ON bm.user_id = u.id
+           WHERE b.id IN (?, ?)`,
+          [deal.creator_business_id, deal.counterparty_business_id]
+        );
+        const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        if (recipientPhone) {
+          const actionMsg = `Watchdog: The dispute on deal "${deal.title}" (Ref: ${deal.reference_no}) has been marked resolved. View: https://www.univaswatchdog.com/deals/${dealId}`;
+          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        }
+      } catch (smsErr) {
+        console.warn('[Dispute Resolved SMS Error]:', smsErr.message);
+      }
 
       // Trigger asynchronous webhook
       WebhookService.dispatch('dispute.resolved', {
