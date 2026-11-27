@@ -1,5 +1,6 @@
 import DealService from '../services/dealService.js';
 import ActivityService from '../services/activityService.js';
+import SmsService from '../services/integrations/smsService.js';
 import { sendSuccess, sendError } from '../utils/response.js';
 
 /**
@@ -333,6 +334,94 @@ export async function getDealReviews(req, res, next) {
     const { dealId } = req.params;
     const result = await DealService.getDealReviews(dealId, req.businessId);
     return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/deals/:dealId/claim
+ * Claims an open/unclaimed deal link for the authenticated counterparty business
+ */
+export async function claimDeal(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const result = await DealService.claimDealForCounterparty({
+      dealId,
+      businessId: req.businessId,
+      userId: req.userId
+    });
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/deals/:dealId/share/sms
+ * Dispatches deal invitation SMS via Termii
+ */
+export async function shareDealViaSms(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const { phone } = req.body;
+
+    if (!phone) {
+      return sendError(res, 'Counterparty phone number is required', 'MISSING_PHONE', 400);
+    }
+
+    const dealDetails = await DealService.getDealDetails(dealId, req.businessId);
+    const deal = dealDetails.deal;
+    const creator = dealDetails.participants.creator;
+
+    const appBaseUrl = process.env.APP_BASE_URL || 'https://www.univaswatchdog.com';
+    const link = `${appBaseUrl}/d/${deal.id}`;
+
+    const sent = await SmsService.sendDealInviteSms({
+      phone,
+      dealTitle: deal.title,
+      dealRef: deal.reference_no,
+      creatorName: creator.name || 'Trading Partner',
+      link
+    });
+
+    return sendSuccess(res, {
+      success: true,
+      sent,
+      phone: SmsService.normalizePhoneNumber(phone),
+      link,
+      reference_no: deal.reference_no,
+      message: 'Invitation SMS dispatched via Termii.'
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/deals/:dealId/share/email
+ * Dispatches deal invitation Email
+ */
+export async function shareDealViaEmail(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const { email } = req.body;
+
+    if (!email) {
+      return sendError(res, 'Counterparty email address is required', 'MISSING_EMAIL', 400);
+    }
+
+    const result = await DealService.sendOrRegenerateInvitation({
+      dealId,
+      businessId: req.businessId,
+      userId: req.userId,
+      invitedEmail: email
+    });
+
+    return sendSuccess(res, {
+      ...result,
+      message: `Invitation email sent to ${email}`
+    });
   } catch (error) {
     next(error);
   }

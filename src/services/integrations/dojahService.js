@@ -428,33 +428,40 @@ class DojahService {
           }
         }
 
+        const [uBioRows] = await pool.query('SELECT id_status, is_id_verified FROM users WHERE id = ?', [userId]);
+        const userHasId = Boolean(uBioRows[0]?.id_status === 'verified' || uBioRows[0]?.is_id_verified);
+        const userNextTier = userHasId ? 'tier_3' : 'tier_2';
+
         await pool.query(
           `UPDATE users 
            SET is_biometric_verified = TRUE,
                biometric_confidence = ?,
                biometric_verified_at = NOW(),
                biometric_reference = ?,
-               biometric_baseline_path = COALESCE(?, biometric_baseline_path)
+               biometric_baseline_path = COALESCE(?, biometric_baseline_path),
+               kyc_tier = CASE WHEN kyc_tier = 'tier_3' THEN 'tier_3' ELSE ? END
            WHERE id = ?`,
-          [livenessScore, reference, baselinePath, userId]
+          [livenessScore, reference, baselinePath, userNextTier, userId]
         );
 
-        if (businessId) {
-          const [bRows] = await pool.query('SELECT is_bank_verified FROM businesses WHERE id = ?', [businessId]);
-          const hasBank = bRows.length > 0 && Boolean(bRows[0].is_bank_verified);
-          const newTier = hasBank ? 'tier_3' : 'tier_2';
-
-          await pool.query(
-            `UPDATE businesses
-             SET is_biometric_verified = TRUE,
-                 biometric_verified_at = NOW(),
-                 business_tier = ?,
-                 trust_score = LEAST(100, trust_score + 15),
-                 trust_status = 'safe'
-             WHERE id = ?`,
-            [newTier, businessId]
-          );
-        }
+        // Propagate biometric verification across ALL businesses linked to this user
+        await pool.query(
+          `UPDATE businesses
+           SET is_biometric_verified = TRUE,
+               biometric_verified_at = NOW(),
+               business_tier = CASE
+                 WHEN id_status = 'verified' OR is_bank_verified = 1 THEN 'tier_3'
+                 ELSE 'tier_2'
+               END,
+               verification_status = CASE
+                 WHEN id_status = 'verified' OR is_bank_verified = 1 THEN 'verified'
+                 ELSE verification_status
+               END,
+               trust_score = LEAST(100, COALESCE(trust_score, 50) + 15),
+               trust_status = 'safe'
+           WHERE id = ? OR id IN (SELECT business_id FROM business_members WHERE user_id = ?)`,
+          [businessId || '', userId]
+        );
       }
     }
 

@@ -269,6 +269,7 @@ export async function loginPhone(req, res) {
     const [users] = await pool.query(
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at,
+              id_type, id_number, id_status, id_verified_at,
               nin_hash, kyc_tier, country_code, default_currency, 
               active_persona, is_id_verified 
        FROM users WHERE phone = ?`,
@@ -302,6 +303,9 @@ export async function loginPhone(req, res) {
         b.is_bank_verified,
         b.bank_verified_at,
         b.is_biometric_verified,
+        b.id_type,
+        b.id_status,
+        b.id_verified_at,
         b.verification_status,
         b.cac_status,
         b.business_tier,
@@ -332,11 +336,11 @@ export async function loginPhone(req, res) {
       persona: activePersona
     });
 
-    const isIndividual = user.account_type === 'individual';
     const isPhoneVerified = !!user.phone_verified_at;
     const isBiometricVerified = Boolean(user.is_biometric_verified || defaultBusiness?.is_biometric_verified);
     const isBankVerified = Boolean(defaultBusiness?.is_bank_verified);
-    const isVerified = isBankVerified && isBiometricVerified;
+    const isIdVerified = Boolean(user.id_status === 'verified' || user.is_id_verified || defaultBusiness?.id_status === 'verified');
+    const isVerified = isBiometricVerified && (isIdVerified || isBankVerified);
 
     setAuthCookie(res, token);
 
@@ -353,17 +357,22 @@ export async function loginPhone(req, res) {
         active_persona: activePersona,
         phone_verified: isPhoneVerified,
         is_biometric_verified: isBiometricVerified,
-        is_id_verified: isBiometricVerified || isBankVerified,
-        kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isBankVerified ? 'tier_2' : 'tier_1')
+        is_id_verified: isIdVerified,
+        id_type: user.id_type || defaultBusiness?.id_type || null,
+        id_status: isIdVerified ? 'verified' : (user.id_status || defaultBusiness?.id_status || 'unverified'),
+        id_verified_at: user.id_verified_at || defaultBusiness?.id_verified_at || null,
+        kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
       business: defaultBusiness,
       available_businesses: memberships,
       active_persona: activePersona,
       trust_radar: trustRadar,
+      is_verified: isVerified,
       verification_checklist: {
         account_type: user.account_type || 'individual',
         phone_verified: isPhoneVerified,
         biometric_verified: isBiometricVerified,
+        id_verified: isIdVerified,
         bank_verified: isBankVerified,
         is_complete: isVerified
       },
@@ -624,6 +633,7 @@ export async function getCurrentUser(req, res) {
       `SELECT id, email, full_name, avatar_url, account_type, phone, country_code, default_currency, 
               active_persona, is_id_verified, phone_verified_at, 
               is_biometric_verified, biometric_confidence, biometric_verified_at,
+              id_type, id_number, id_status, id_verified_at,
               nin_hash, kyc_tier, created_at 
        FROM users WHERE id = ?`,
       [userId]
@@ -650,6 +660,9 @@ export async function getCurrentUser(req, res) {
         b.is_bank_verified,
         b.bank_verified_at,
         b.is_biometric_verified,
+        b.id_type,
+        b.id_status,
+        b.id_verified_at,
         b.verification_status,
         b.cac_status,
         b.business_tier,
@@ -671,11 +684,11 @@ export async function getCurrentUser(req, res) {
       trustRadar = await TrustRadarService.evaluateBusinessTrust(activeBusiness.id);
     }
 
-    const isIndividual = user.account_type === 'individual';
     const isPhoneVerified = !!user.phone_verified_at;
     const isBiometricVerified = Boolean(user.is_biometric_verified || activeBusiness?.is_biometric_verified);
     const isBankVerified = Boolean(activeBusiness?.is_bank_verified);
-    const isVerified = isBankVerified && isBiometricVerified;
+    const isIdVerified = Boolean(user.id_status === 'verified' || user.is_id_verified || activeBusiness?.id_status === 'verified');
+    const isVerified = isBiometricVerified && (isIdVerified || isBankVerified);
 
     return sendSuccess(res, {
       user: {
@@ -684,15 +697,17 @@ export async function getCurrentUser(req, res) {
         email: user.email,
         full_name: user.full_name,
         avatar_url: user.avatar_url || null,
-        avatar_url: user.avatar_url || null,
         account_type: user.account_type || 'individual',
         country_code: user.country_code || 'NG',
         default_currency: user.default_currency || 'NGN',
         active_persona: user.active_persona || 'buyer',
         phone_verified: isPhoneVerified,
         is_biometric_verified: isBiometricVerified,
-        is_id_verified: isBiometricVerified || isBankVerified,
-        kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isBankVerified ? 'tier_2' : 'tier_1')
+        is_id_verified: isIdVerified,
+        id_type: user.id_type || activeBusiness?.id_type || null,
+        id_status: isIdVerified ? 'verified' : (user.id_status || activeBusiness?.id_status || 'unverified'),
+        id_verified_at: user.id_verified_at || activeBusiness?.id_verified_at || null,
+        kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
       active_business_id: activeBusiness?.id || null,
       active_role: req.role || 'owner',
@@ -703,6 +718,7 @@ export async function getCurrentUser(req, res) {
         account_type: user.account_type || 'individual',
         phone_verified: isPhoneVerified,
         biometric_verified: isBiometricVerified,
+        id_verified: isIdVerified,
         bank_verified: isBankVerified,
         is_complete: isVerified
       },

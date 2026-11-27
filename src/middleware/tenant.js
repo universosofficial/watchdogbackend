@@ -33,6 +33,7 @@ export async function requireDealAccess(req, res, next) {
         d.reference_no,
         d.creator_business_id,
         d.counterparty_business_id,
+        d.invited_phone,
         d.title,
         d.description,
         d.amount,
@@ -54,7 +55,22 @@ export async function requireDealAccess(req, res, next) {
 
     // Tenant Isolation Check
     const isCreator = req.businessId === deal.creator_business_id;
-    const isCounterparty = req.businessId === deal.counterparty_business_id;
+    let isCounterparty = req.businessId === deal.counterparty_business_id;
+
+    // Seamless Auto-Link: If deal has no assigned counterparty yet and invited_phone matches caller's phone
+    if (!isCreator && !isCounterparty && !deal.counterparty_business_id && deal.invited_phone && ['draft', 'awaiting_acceptance'].includes(deal.status)) {
+      const [users] = await pool.query('SELECT phone FROM users WHERE id = ? LIMIT 1', [req.userId]);
+      const userDigits = String(users[0]?.phone || '').replace(/\D/g, '').slice(-10);
+      const invitedDigits = String(deal.invited_phone || '').replace(/\D/g, '').slice(-10);
+      if (userDigits.length >= 9 && userDigits === invitedDigits) {
+        await pool.query(
+          'UPDATE deals SET counterparty_business_id = ?, updated_at = NOW() WHERE id = ? AND counterparty_business_id IS NULL',
+          [req.businessId, deal.id]
+        );
+        deal.counterparty_business_id = req.businessId;
+        isCounterparty = true;
+      }
+    }
 
     if (!isCreator && !isCounterparty) {
       return sendError(

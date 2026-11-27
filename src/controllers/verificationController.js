@@ -2,6 +2,8 @@ import KycService from '../services/integrations/kycService.js';
 import DojahService from '../services/integrations/dojahService.js';
 import TrustRadarService from '../services/trustRadarService.js';
 import NubanService from '../services/nubanService.js';
+import storageService from '../services/storageService.js';
+import crypto from 'crypto';
 import { sendSuccess, sendError } from '../utils/response.js';
 
 /**
@@ -163,6 +165,83 @@ export async function getTrustRadar(req, res, next) {
     }
 
     const result = await TrustRadarService.evaluateBusinessTrust(targetBusinessId);
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/verification/government-id
+ * Uploads sovereign Government ID (NIN, Driver's License, Voter's Card, Passport)
+ * Validates ID format, requires document proof, uploads to Cloudinary/Storage (never raw Base64 in SQL)
+ */
+export async function uploadGovernmentId(req, res, next) {
+  try {
+    const { id_type, id_number, id_document_url, document_file, notes } = req.body;
+
+    if (!id_type || !id_number) {
+      return sendError(res, 'Government ID type and ID number are required.', 'MISSING_FIELDS', 400);
+    }
+
+    let documentUrl = null;
+    let documentHash = null;
+
+    // 1. Handle Multipart File Upload (Preferred)
+    if (req.file && req.file.buffer) {
+      documentHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+      const uploadResult = await storageService.saveFile(req.file, 'kyc_ids', true);
+      documentUrl = uploadResult.secureUrl || uploadResult.filePath;
+    } else {
+      // 2. Handle Base64 Data URL fallback cleanly by converting to Buffer & saving via storageService
+      const rawDoc = id_document_url || document_file || null;
+      if (rawDoc && typeof rawDoc === 'string' && rawDoc.startsWith('data:')) {
+        const match = rawDoc.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/);
+        if (!match) {
+          return sendError(res, 'Invalid document file encoding. Please upload a valid PNG, JPG, or PDF.', 'INVALID_DOCUMENT', 400);
+        }
+        const mimeType = match[1];
+        const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf']);
+        if (!allowedMimes.has(mimeType)) {
+          return sendError(res, `Unsupported document type '${mimeType}'. Please upload PNG, JPG, WebP, or PDF.`, 'INVALID_MIME_TYPE', 400);
+        }
+        const buffer = Buffer.from(match[2], 'base64');
+        if (buffer.length > 5 * 1024 * 1024) {
+          return sendError(res, 'ID document file must be 5MB or smaller.', 'FILE_TOO_LARGE', 400);
+        }
+        documentHash = crypto.createHash('sha256').update(buffer).digest('hex');
+        const ext = mimeType === 'application/pdf' ? 'pdf' : (mimeType.split('/')[1] || 'jpg');
+        const uploadResult = await storageService.saveFile({
+          originalname: `gov_id_${req.userId}_${Date.now()}.${ext}`,
+          mimetype: mimeType,
+          buffer,
+          size: buffer.length
+        }, 'kyc_ids', true);
+        documentUrl = uploadResult.secureUrl || uploadResult.filePath;
+      } else if (rawDoc && typeof rawDoc === 'string' && /^https?:\/\//i.test(rawDoc)) {
+        documentUrl = rawDoc;
+      }
+    }
+
+    if (!documentUrl) {
+      return sendError(
+        res,
+        'A clear photo or PDF scan of your official Government ID is required for verification.',
+        'DOCUMENT_REQUIRED',
+        400
+      );
+    }
+
+    const result = await KycService.uploadGovernmentId({
+      userId: req.userId,
+      businessId: req.businessId,
+      idType: id_type,
+      idNumber: id_number,
+      documentUrl,
+      documentHash,
+      notes
+    });
+
     return sendSuccess(res, result);
   } catch (error) {
     next(error);

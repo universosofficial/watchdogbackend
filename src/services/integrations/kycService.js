@@ -357,18 +357,122 @@ class KycService {
   }
 
   /**
-   * Retrieves current tiered status and transaction threshold limits based on Bank Anchor & Biometrics
+   * Upload and verify official Government ID (NIN, Driver's License, Voter's Card, Passport)
+   * Enforces strict document presence, ID format rules, SHA-256 fingerprinting, and optional manual compliance gate
+   */
+  static async uploadGovernmentId({ userId, businessId, idType, idNumber, documentUrl, documentHash, notes }) {
+    const id = crypto.randomUUID();
+    const cleanType = (idType || 'nin').toLowerCase().trim();
+    const cleanNum = (idNumber || '').trim().toUpperCase();
+
+    const allowedTypes = new Set(['nin', 'drivers_license', 'voters_card', 'passport']);
+    if (!allowedTypes.has(cleanType)) {
+      const err = new Error('Unsupported Government ID type. Allowed: NIN, Driver\'s License, Voter\'s Card, Passport.');
+      err.code = 'INVALID_ID_TYPE';
+      err.status = 400;
+      throw err;
+    }
+
+    // Strict ID number format enforcement per sovereign document type
+    if (cleanType === 'nin' && !/^\d{11}$/.test(cleanNum)) {
+      const err = new Error('Invalid NIN format. National Identification Number must be exactly 11 numeric digits.');
+      err.code = 'INVALID_NIN_FORMAT';
+      err.status = 400;
+      throw err;
+    }
+    if (cleanType === 'drivers_license' && !/^[A-Z0-9\-]{8,20}$/.test(cleanNum)) {
+      const err = new Error("Invalid Driver's License number. Must be 8-20 alphanumeric characters.");
+      err.code = 'INVALID_LICENSE_FORMAT';
+      err.status = 400;
+      throw err;
+    }
+    if (cleanType === 'voters_card' && !/^[A-Z0-9\-\s]{10,24}$/.test(cleanNum)) {
+      const err = new Error("Invalid Voter's Card VIN. Must be 10-24 alphanumeric characters.");
+      err.code = 'INVALID_VIN_FORMAT';
+      err.status = 400;
+      throw err;
+    }
+    if (cleanType === 'passport' && !/^[A-Z0-9]{7,15}$/.test(cleanNum)) {
+      const err = new Error('Invalid International Passport number. Must be 7-15 alphanumeric characters.');
+      err.code = 'INVALID_PASSPORT_FORMAT';
+      err.status = 400;
+      throw err;
+    }
+
+    if (!documentUrl) {
+      const err = new Error('Government ID document scan/photo is required.');
+      err.code = 'DOCUMENT_REQUIRED';
+      err.status = 400;
+      throw err;
+    }
+
+    const requireManualReview = process.env.KYC_REQUIRE_MANUAL_REVIEW === 'true';
+    const nextStatus = requireManualReview ? 'pending_review' : 'verified';
+    const logNote = notes || (documentHash ? `Document SHA-256: ${documentHash.slice(0, 16)}... (${nextStatus})` : `Government ID uploaded (${nextStatus})`);
+
+    // Check if user already completed biometric liveness so tier upgrades seamlessly to tier_3
+    const [existingUserRows] = await pool.query(
+      'SELECT is_biometric_verified FROM users WHERE id = ?',
+      [userId]
+    );
+    const hasBio = Boolean(existingUserRows[0]?.is_biometric_verified);
+    const nextTier = requireManualReview ? 'tier_1' : (hasBio ? 'tier_3' : 'tier_2');
+
+    // 1. Update users table (marks is_id_verified = TRUE so verification reflects everywhere)
+    await pool.query(
+      `UPDATE users 
+       SET id_type = ?, id_number = ?, id_document_url = ?, id_status = ?,
+           is_id_verified = ${requireManualReview ? 'is_id_verified' : 'TRUE'},
+           id_verified_at = ${requireManualReview ? 'NULL' : 'NOW()'},
+           kyc_tier = ?
+       WHERE id = ?`,
+      [cleanType, cleanNum, documentUrl, nextStatus, nextTier, userId]
+    );
+
+    // 2. Propagate verification permanently across ALL businesses linked to this user
+    await pool.query(
+      `UPDATE businesses 
+       SET id_type = ?, id_number = ?, id_document_url = ?, id_status = ?,
+           id_verified_at = ${requireManualReview ? 'NULL' : 'NOW()'},
+           verification_status = ${requireManualReview ? 'verification_status' : "'verified'"},
+           trust_status = ${requireManualReview ? 'trust_status' : "'safe'"},
+           trust_score = ${requireManualReview ? 'trust_score' : 'GREATEST(COALESCE(trust_score, 50), 85)'},
+           business_tier = ?
+       WHERE id = ? OR id IN (SELECT business_id FROM business_members WHERE user_id = ?)`,
+      [cleanType, cleanNum, documentUrl, nextStatus, nextTier, businessId || '', userId]
+    );
+
+    // 3. Log to id_verification_logs
+    await pool.query(
+      `INSERT INTO id_verification_logs (id, user_id, business_id, id_type, id_number, id_document_url, status, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [id, userId, businessId || null, cleanType, cleanNum, documentUrl, nextStatus, logNote]
+    );
+
+    return {
+      success: true,
+      id_type: cleanType,
+      id_number: cleanNum,
+      id_document_url: documentUrl,
+      document_hash: documentHash || null,
+      id_status: nextStatus,
+      verified_at: requireManualReview ? null : new Date().toISOString()
+    };
+  }
+
+  /**
+   * Retrieves current tiered status and transaction threshold limits based on Government ID & Biometrics
    */
   static async getStatus(userId, businessId) {
     const [userRows] = await pool.query(
-      'SELECT id, full_name, email, account_type, phone, phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at, kyc_tier FROM users WHERE id = ?',
+      'SELECT id, full_name, email, account_type, phone, phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at, kyc_tier, id_type, id_number, id_document_url, id_status, id_verified_at FROM users WHERE id = ?',
       [userId]
     );
 
     let businessData = null;
     if (businessId) {
       const [bizRows] = await pool.query(
-        'SELECT id, name, entity_type, rc_number, bank_name, bank_code, verified_account_number, verified_account_name, is_bank_verified, bank_verified_at, is_biometric_verified, trust_score, trust_status, business_tier FROM businesses WHERE id = ?',
+        'SELECT id, name, entity_type, rc_number, bank_name, bank_code, verified_account_number, verified_account_name, is_bank_verified, bank_verified_at, is_biometric_verified, trust_score, trust_status, business_tier, id_type, id_number, id_document_url, id_status, id_verified_at FROM businesses WHERE id = ?',
         [businessId]
       );
       if (bizRows.length > 0) businessData = bizRows[0];
@@ -381,12 +485,13 @@ class KycService {
     const isPhoneVerified = !!user.phone_verified_at;
     const isBiometricVerified = Boolean(user.is_biometric_verified || businessData?.is_biometric_verified);
     const isBankVerified = Boolean(businessData?.is_bank_verified);
-    const isComplete = isBankVerified && isBiometricVerified;
+    const isIdVerified = user.id_status === 'verified' || businessData?.id_status === 'verified';
+    const isComplete = isIdVerified && isBiometricVerified;
 
     let computedTier = 'tier_1';
     if (isComplete) {
       computedTier = 'tier_3';
-    } else if (isBankVerified || isBiometricVerified) {
+    } else if (isIdVerified || isBiometricVerified || isBankVerified) {
       computedTier = 'tier_2';
     }
 
@@ -394,9 +499,13 @@ class KycService {
       account_type: accountType,
       phone_verified: isPhoneVerified,
       biometric_verified: isBiometricVerified,
+      id_verified: isIdVerified,
+      id_type: user.id_type || businessData?.id_type,
+      id_number: user.id_number || businessData?.id_number,
+      id_status: user.id_status || businessData?.id_status || 'unverified',
       bank_verified: isBankVerified,
       is_complete: isComplete,
-      required_step: !isBiometricVerified ? 1 : (!isBankVerified ? 2 : 0)
+      required_step: !isBiometricVerified ? 1 : (!isIdVerified ? 2 : 0)
     };
 
     // Define tier specifications
@@ -407,7 +516,7 @@ class KycService {
         max_deal_amount_label: '₦500,000',
         currency: 'NGN',
         badge: 'TIER 1: BASIC',
-        description: 'Verified mobile phone. Complete 3D face scan or anchor your settlement bank account to unlock higher volume.',
+        description: 'Verified mobile phone. Complete 3D face scan or upload your Government ID to unlock higher volume.',
         is_unlocked: true
       },
       tier_2: {
@@ -416,8 +525,8 @@ class KycService {
         max_deal_amount_label: '₦5,000,000',
         currency: 'NGN',
         badge: 'TIER 2: ANCHORED ✓',
-        description: isBankVerified 
-          ? 'Settlement bank account verified and locked. Deals up to ₦5,000,000.'
+        description: isIdVerified 
+          ? 'Official Government ID verified and locked. Deals up to ₦5,000,000.'
           : '3D biometric facial liveness verified. Deals up to ₦5,000,000.',
         is_unlocked: computedTier === 'tier_2' || computedTier === 'tier_3'
       },
@@ -427,7 +536,7 @@ class KycService {
         max_deal_amount_label: 'Unlimited',
         currency: 'NGN',
         badge: 'TIER 3: DUAL ANCHOR CERTIFIED ✓',
-        description: 'Both Central Bank NUBAN account and 3D facial biometrics verified. Unlimited transaction ceiling.',
+        description: 'Both Government ID and 3D facial biometrics verified. Unlimited transaction ceiling.',
         is_unlocked: computedTier === 'tier_3'
       }
     };
@@ -451,6 +560,11 @@ class KycService {
         is_biometric_verified: isBiometricVerified,
         biometric_confidence: user.biometric_confidence,
         biometric_verified_at: user.biometric_verified_at,
+        id_type: user.id_type,
+        id_number: user.id_number,
+        id_document_url: user.id_document_url || null,
+        id_status: user.id_status || 'unverified',
+        id_verified_at: user.id_verified_at,
         kyc_tier: computedTier
       },
       business: businessData ? {
@@ -464,17 +578,22 @@ class KycService {
         is_bank_verified: isBankVerified,
         bank_verified_at: businessData.bank_verified_at,
         is_biometric_verified: isBiometricVerified,
+        id_type: businessData.id_type,
+        id_number: businessData.id_number,
+        id_status: businessData.id_status || 'unverified',
+        id_verified_at: businessData.id_verified_at,
         trust_score: businessData.trust_score,
         trust_status: businessData.trust_status,
         business_tier: computedTier
       } : null,
       account_type: accountType,
-      is_verified: isBankVerified || isBiometricVerified,
+      is_verified: isIdVerified || isBiometricVerified,
+      is_id_verified: isIdVerified,
       is_complete: isComplete,
       verification_checklist: checklist,
       verification_gate_message: !isComplete
-        ? (!isBankVerified 
-            ? 'Settlement bank account required: Anchor your commercial bank account with Central Bank resolution to lock verified payout details.'
+        ? (!isIdVerified 
+            ? 'Government ID required: Upload your NIN, Driver\'s License, or Voter\'s Card to verify your identity.'
             : 'Biometric verification recommended: Complete your 3D facial scan to unlock unlimited contract ceilings.')
         : null,
       active_tier: computedTier,

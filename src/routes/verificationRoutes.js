@@ -6,11 +6,13 @@ import {
   resolveBankAccount,
   anchorBankAccount,
   verifyBiometricLiveness,
-  authorizeBiometricStepUp
+  authorizeBiometricStepUp,
+  uploadGovernmentId
 } from '../controllers/verificationController.js';
 import { authenticate, requireBusiness } from '../middleware/auth.js';
 import { biometricRateLimiter } from '../middleware/rateLimiter.js';
 import { idempotency } from '../middleware/idempotency.js';
+import { evidenceUpload } from '../middleware/upload.js';
 
 const router = Router();
 
@@ -27,11 +29,19 @@ router.use(authenticate);
 // Verification Status (Biometrics, Bank Anchor, Trust Radar)
 router.get('/status', getVerificationStatus);
 
-// Verification Form 1: NUBAN Bank Account Resolution & Anchoring
+// Verification Form 1: Sovereign Government ID Upload (Supports Multipart FormData OR Base64 JSON)
+router.post('/government-id', (req, res, next) => {
+  if (req.is('multipart/form-data')) {
+    return evidenceUpload.single('document')(req, res, next);
+  }
+  return next();
+}, uploadGovernmentId);
+
+// Verification Form 2: NUBAN Bank Account Resolution & Anchoring (Optional Settlement Details)
 router.post('/bank/resolve', resolveBankAccount);
 router.post('/bank', requireBusiness, anchorBankAccount);
 
-// Verification Form 2: Biometric Facial Liveness
+// Verification Form 3: Biometric Facial Liveness
 router.post('/biometric/liveness', biometricRateLimiter, idempotency(), verifyBiometricLiveness);
 router.post('/dojah/liveness', biometricRateLimiter, idempotency(), verifyBiometricLiveness); // Backward-compatible alias
 

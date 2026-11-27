@@ -62,9 +62,11 @@ export class DealService {
       throw new AppError('Deal amount must be a positive number', 400, 'INVALID_AMOUNT');
     }
 
-    const effectiveTerms = (termsText && termsText.trim()) 
-      ? termsText.trim() 
-      : 'Standard Non-Custodial Agreement: Counterparty delivers agreed goods or services in accordance with stated timeline. Buyer settles payment off-platform via verified bank transfer and logs evidence. Seller attests payment within 24 hours of bank clearance.';
+    if (!termsText || !termsText.trim()) {
+      throw new AppError('Deal terms are required before creating a deal.', 400, 'MISSING_TERMS');
+    }
+
+    const effectiveTerms = termsText.trim();
 
     const conn = await getConnection();
     try {
@@ -92,31 +94,14 @@ export class DealService {
         [creatorBusinessId]
       );
 
-      // ZERO-FRICTION BUYER POLICY:
-      // Buyers MUST NOT be gated behind Government ID, NIN, SSN, or CAC verification. Phone OTP is sufficient.
+      // ZERO-FRICTION DEAL CREATION:
+      // Verification runs strictly on the seller's end when accepting a deal, never during deal creation.
       if (!isPhoneVerified) {
         throw new AppError(
           'Please verify your phone number via SMS OTP before initiating deals.',
           403,
           'PHONE_VERIFICATION_REQUIRED'
         );
-      }
-
-      // Sellers creating provider contracts are bound by tier verification limits
-      if (persona === 'seller') {
-        const isBankVerified = Boolean(creatorBizRows[0]?.is_bank_verified);
-        const isBiometricVerified = Boolean(user?.is_biometric_verified || creatorBizRows[0]?.is_biometric_verified);
-        const creatorTier = (isBankVerified && isBiometricVerified)
-          ? 'tier_3'
-          : (isBankVerified || isBiometricVerified ? 'tier_2' : (creatorBizRows[0]?.business_tier || 'tier_1'));
-        const maxAllowed = TIER_LIMITS[creatorTier] || 500000;
-        if (Number(amount) > maxAllowed) {
-          throw new AppError(
-            `Contract value (₦${Number(amount).toLocaleString()}) exceeds your Tier limit (₦${maxAllowed.toLocaleString()}). Anchor your settlement bank account or complete 3D facial verification to unlock higher contract limits.`,
-            403,
-            'TIER_LIMIT_EXCEEDED'
-          );
-        }
       }
 
       const dealId = crypto.randomUUID();
@@ -164,14 +149,15 @@ export class DealService {
       // 1. Insert Deal record in 'draft' status
       await conn.query(
         `INSERT INTO deals (
-          id, reference_no, creator_business_id, counterparty_business_id, invited_phone,
+          id, reference_no, creator_business_id, creator_role, counterparty_business_id, invited_phone,
           title, description, amount, currency, status, current_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1, NOW(), NOW())`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1, NOW(), NOW())`,
         [
           dealId,
           referenceNo,
           creatorBusinessId,
+          persona,
           resolvedCounterpartyId,
           normPhone,
           title.trim(),
@@ -281,12 +267,13 @@ export class DealService {
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
-          [deal.creator_business_id, deal.counterparty_business_id]
+          [creatorBusinessId, counterpartyBusinessId]
         );
         const otherParty = bizUsers.find(b => b.business_id !== creatorBusinessId);
-        const recipientPhone = targetPhone || otherParty?.phone || deal.invited_phone;
+        const recipientPhone = targetPhone || otherParty?.phone || invitedPhone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: You have been invited to deal "${title.trim()}" (Ref: ${referenceNo}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          const appBaseUrl = process.env.APP_BASE_URL || 'https://www.univaswatchdog.com';
+          const actionMsg = `Watchdog: You have been invited to deal "${title.trim()}" (Ref: ${referenceNo}). Review & sign: ${appBaseUrl}/d/${dealId}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -299,6 +286,8 @@ export class DealService {
       return {
         id: dealId,
         reference_no: referenceNo,
+        creator_business_id: creatorBusinessId,
+        creator_role: persona,
         title: title.trim(),
         description: description ? description.trim() : null,
         amount: Number(amount),
@@ -357,12 +346,27 @@ export class DealService {
         d.currency,
         d.status,
         d.current_version,
+        d.creator_role,
         d.created_at,
         d.updated_at,
         b1.id AS creator_business_id,
         b1.name AS creator_business_name,
+        b1.id_status AS creator_id_status,
+        b1.is_bank_verified AS creator_is_bank_verified,
+        b1.is_biometric_verified AS creator_is_biometric_verified,
         b2.id AS counterparty_business_id,
         b2.name AS counterparty_business_name,
+        b2.id_status AS counterparty_id_status,
+        b2.is_bank_verified AS counterparty_is_bank_verified,
+        b2.is_biometric_verified AS counterparty_is_biometric_verified,
+        CASE 
+          WHEN b2.id_status = 'verified' OR b2.is_bank_verified = 1 OR b2.is_biometric_verified = 1 THEN 1 
+          ELSE 0 
+        END AS is_counterparty_verified,
+        CASE 
+          WHEN b1.id_status = 'verified' OR b1.is_bank_verified = 1 OR b1.is_biometric_verified = 1 THEN 1 
+          ELSE 0 
+        END AS is_creator_verified,
         CASE 
           WHEN d.creator_business_id = ? THEN 'creator'
           ELSE 'counterparty'
@@ -376,13 +380,23 @@ export class DealService {
       [businessId, ...queryParams, limitNum, offset]
     );
 
+    const mappedDeals = deals.map(d => ({
+      ...d,
+      is_counterparty_verified: Boolean(d.is_counterparty_verified),
+      counterparty_verified: Boolean(d.is_counterparty_verified),
+      is_creator_verified: Boolean(d.is_creator_verified),
+      is_partner_verified: d.caller_role === 'creator' 
+        ? Boolean(d.is_counterparty_verified) 
+        : Boolean(d.is_creator_verified)
+    }));
+
     return {
       count: total,
       total,
       page: pageNum,
       limit: limitNum,
       total_pages: Math.ceil(total / limitNum),
-      deals
+      deals: mappedDeals
     };
   }
 
@@ -400,6 +414,7 @@ export class DealService {
         d.currency,
         d.status,
         d.current_version,
+        d.creator_role,
         d.created_at,
         d.updated_at,
         b1.id AS creator_business_id,
@@ -414,6 +429,8 @@ export class DealService {
         b1.verified_account_name AS creator_verified_account_name,
         b1.is_bank_verified AS creator_is_bank_verified,
         b1.is_biometric_verified AS creator_is_biometric_verified,
+        b1.id_status AS creator_id_status,
+        b1.id_type AS creator_id_type,
         u1.phone AS creator_phone,
         b2.id AS counterparty_business_id,
         b2.name AS counterparty_business_name,
@@ -427,6 +444,8 @@ export class DealService {
         b2.verified_account_name AS counterparty_verified_account_name,
         b2.is_bank_verified AS counterparty_is_bank_verified,
         b2.is_biometric_verified AS counterparty_is_biometric_verified,
+        b2.id_status AS counterparty_id_status,
+        b2.id_type AS counterparty_id_type,
         u2.phone AS counterparty_phone
       FROM deals d
       LEFT JOIN businesses b1 ON d.creator_business_id = b1.id
@@ -591,6 +610,11 @@ export class DealService {
       deal: {
         id: deal.id,
         reference_no: deal.reference_no,
+        creator_business_id: deal.creator_business_id,
+        creator_business_name: deal.creator_business_name,
+        creator_role: deal.creator_role || null,
+        counterparty_business_id: deal.counterparty_business_id,
+        counterparty_business_name: deal.counterparty_business_name,
         title: deal.title,
         description: deal.description,
         amount: deal.amount,
@@ -614,6 +638,8 @@ export class DealService {
           cac_status: deal.creator_cac_status || 'unverified',
           is_bank_verified: Boolean(deal.creator_is_bank_verified),
           is_biometric_verified: Boolean(deal.creator_is_biometric_verified),
+          is_id_verified: deal.creator_id_status === 'verified',
+          id_status: deal.creator_id_status || 'unverified',
           tier_badge: deal.creator_business_tier === 'tier_3'
             ? 'Dual-Anchor Verified ✓'
             : (deal.creator_business_tier === 'tier_2' ? 'Anchored Profile' : 'Basic Tier')
@@ -629,13 +655,20 @@ export class DealService {
               cac_status: deal.counterparty_cac_status || 'unverified',
               is_bank_verified: Boolean(deal.counterparty_is_bank_verified),
               is_biometric_verified: Boolean(deal.counterparty_is_biometric_verified),
+              is_id_verified: deal.counterparty_id_status === 'verified',
+              id_status: deal.counterparty_id_status || 'unverified',
+              is_verified: Boolean(deal.counterparty_id_status === 'verified' || deal.counterparty_is_bank_verified || deal.counterparty_is_biometric_verified),
               tier_badge: deal.counterparty_business_tier === 'tier_3'
                 ? 'Dual-Anchor Verified ✓'
                 : (deal.counterparty_business_tier === 'tier_2' ? 'Anchored Profile' : 'Basic Tier')
             }
           : null,
         caller_role: callerRole,
-        has_unverified_party: !Boolean(deal.counterparty_is_bank_verified || deal.creator_is_bank_verified)
+        has_unverified_party: !Boolean(
+          (deal.creator_id_status === 'verified' || deal.creator_is_bank_verified) &&
+          (deal.counterparty_id_status === 'verified' || deal.counterparty_is_bank_verified)
+        ),
+        is_counterparty_verified: Boolean(deal.counterparty_id_status === 'verified' || deal.counterparty_is_bank_verified || deal.counterparty_is_biometric_verified)
       },
       current_version: currentVersion,
       all_versions: allVersions,
@@ -678,6 +711,7 @@ export class DealService {
         b1.business_tier AS creator_business_tier,
         b1.is_bank_verified AS creator_is_bank_verified,
         b1.is_biometric_verified AS creator_is_biometric_verified,
+        b1.id_status AS creator_id_status,
         b2.id AS counterparty_business_id,
         b2.name AS counterparty_business_name
       FROM deals d
@@ -760,7 +794,9 @@ export class DealService {
         name: deal.creator_business_name,
         verification_status: deal.creator_verification_status,
         is_bank_verified: Boolean(deal.creator_is_bank_verified),
+        is_id_verified: deal.creator_id_status === 'verified',
         is_biometric_verified: Boolean(deal.creator_is_biometric_verified),
+        is_verified: Boolean(deal.creator_id_status === 'verified' || deal.creator_is_bank_verified),
         tier: deal.creator_business_tier || 'tier_1',
         reputation
       },
@@ -771,6 +807,96 @@ export class DealService {
       current_version: currentVersion,
       evidence
     };
+  }
+
+  /**
+   * Claim an open / unclaimed deal as counterparty after reviewing public preview link (/d/:dealId)
+   */
+  static async claimDealForCounterparty({ dealId, businessId, userId }) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [deals] = await conn.query(
+        'SELECT * FROM deals WHERE id = ? OR reference_no = ? FOR UPDATE',
+        [dealId, dealId]
+      );
+
+      if (deals.length === 0) {
+        throw new AppError('Deal not found or link has expired', 404, 'DEAL_NOT_FOUND');
+      }
+
+      const deal = deals[0];
+
+      // Already creator or already assigned counterparty
+      if (deal.creator_business_id === businessId) {
+        await conn.commit();
+        return { deal_id: deal.id, claimed: true, role: 'creator', status: deal.status };
+      }
+
+      if (deal.counterparty_business_id === businessId) {
+        await conn.commit();
+        return { deal_id: deal.id, claimed: true, role: 'counterparty', status: deal.status };
+      }
+
+      // Guard: deal already claimed by another business
+      if (deal.counterparty_business_id && deal.counterparty_business_id !== businessId) {
+        throw new AppError(
+          'This agreement has already been claimed by another trading partner.',
+          403,
+          'DEAL_ALREADY_CLAIMED'
+        );
+      }
+
+      // Only open draft / awaiting_acceptance deals can be claimed via link
+      if (!['draft', 'awaiting_acceptance'].includes(deal.status)) {
+        throw new AppError(
+          `This agreement cannot be claimed because its status is '${deal.status}'.`,
+          400,
+          'DEAL_NOT_CLAIMABLE'
+        );
+      }
+
+      const nextStatus = deal.status === 'draft' ? 'awaiting_acceptance' : deal.status;
+
+      await conn.query(
+        `UPDATE deals
+         SET counterparty_business_id = ?, status = ?, updated_at = NOW()
+         WHERE id = ?`,
+        [businessId, nextStatus, deal.id]
+      );
+
+      // Mark any pending invitations for this deal accepted
+      await conn.query(
+        `UPDATE deal_invitations
+         SET status = 'accepted', accepted_at = NOW()
+         WHERE deal_id = ? AND status = 'pending'`,
+        [deal.id]
+      );
+
+      await ActivityService.logActivity(
+        {
+          dealId: deal.id,
+          actorBusinessId: businessId,
+          actorUserId: userId,
+          actionType: 'COUNTERPARTY_JOINED',
+          metadata: {
+            via: 'public_deal_link',
+            previous_status: deal.status,
+            new_status: nextStatus
+          }
+        },
+        conn
+      );
+
+      await conn.commit();
+      return { deal_id: deal.id, claimed: true, role: 'counterparty', status: nextStatus };
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   /**
@@ -921,46 +1047,36 @@ export class DealService {
       throw new AppError('Your business is not a recognized party to this deal', 403, 'FORBIDDEN');
     }
 
-    // 1. Mandatory Identity Verification Gate Check on Acceptance (Dual-Anchor Architecture)
+    // 1. Seller-Only One-Time Watchdog Verification Gate on Deal Acceptance
+    // Resolve per-deal Seller vs Buyer deterministically via deal.creator_role (fallback to active_persona for legacy rows).
+    // Buyers never face identity verification prompts; Sellers verify once on first acceptance and stay verified across Watchdog.
     const [userRows] = await pool.query(
-      'SELECT id, phone_verified_at, is_biometric_verified, account_type FROM users WHERE id = ?',
+      'SELECT id, phone_verified_at, is_biometric_verified, is_id_verified, id_status, account_type, active_persona FROM users WHERE id = ?',
       [userId]
     );
     const user = userRows[0];
-    const isPhoneVerified = !!user?.phone_verified_at;
+    let isCallerSeller;
+    if (deal.creator_role === 'buyer' || deal.creator_role === 'seller') {
+      isCallerSeller = isCreator ? (deal.creator_role === 'seller') : (deal.creator_role === 'buyer');
+    } else {
+      isCallerSeller = user?.active_persona !== 'buyer';
+    }
 
-    const [callerBizRows] = await pool.query(
-      'SELECT id, name, business_tier, is_bank_verified, is_biometric_verified, entity_type FROM businesses WHERE id = ?',
-      [businessId]
-    );
-    const isBankVerified = Boolean(callerBizRows[0]?.is_bank_verified);
-    const isBiometricVerified = Boolean(user?.is_biometric_verified || callerBizRows[0]?.is_biometric_verified);
-    const isVerified = isPhoneVerified && (isBankVerified || isBiometricVerified);
+    if (isCallerSeller) {
+      const [callerBizRows] = await pool.query(
+        'SELECT id, name, business_tier, is_bank_verified, is_biometric_verified, id_status, entity_type FROM businesses WHERE id = ?',
+        [businessId]
+      );
+      const isBankVerified = Boolean(callerBizRows[0]?.is_bank_verified);
+      const isIdVerified = Boolean(user?.id_status === 'verified' || user?.is_id_verified || callerBizRows[0]?.id_status === 'verified');
+      const isBiometricVerified = Boolean(user?.is_biometric_verified || callerBizRows[0]?.is_biometric_verified);
+      const isCompleteVerified = isBiometricVerified && (isIdVerified || isBankVerified);
 
-    // ZERO-FRICTION BUYER POLICY:
-    // Buyers are NEVER gated behind bank or biometric verification. Phone OTP is sufficient.
-    // Gating applies strictly to Sellers accepting supply/contractor obligations.
-    const isBuyerRole = (user?.active_persona === 'buyer');
-
-    if (!isBuyerRole) {
-      if (!isVerified) {
+      if (!isCompleteVerified) {
         throw new AppError(
-          `Seller identity verification required: Before accepting commercial supply contracts, please anchor your settlement bank account or complete 3D facial verification in the Verification Center.`,
+          'Complete your one-time Watchdog seller verification (Face check + Government ID) to accept and sign this deal.',
           403,
           'VERIFICATION_REQUIRED'
-        );
-      }
-
-      // Tier Ceiling Enforcement on Acceptance for Sellers
-      const callerTier = (isBankVerified && isBiometricVerified) 
-        ? 'tier_3' 
-        : (isBankVerified || isBiometricVerified ? 'tier_2' : (callerBizRows[0]?.business_tier || 'tier_1'));
-      const maxAllowed = TIER_LIMITS[callerTier] || 500000;
-      if (Number(deal.amount) > maxAllowed) {
-        throw new AppError(
-          `This contract amount (₦${Number(deal.amount).toLocaleString()}) exceeds your Tier limit (₦${maxAllowed.toLocaleString()}). Complete dual-anchor verification to unlock unlimited contract ceilings.`,
-          403,
-          'TIER_LIMIT_EXCEEDED'
         );
       }
     }
