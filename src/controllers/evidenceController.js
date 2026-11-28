@@ -223,7 +223,12 @@ export async function downloadEvidence(req, res, next) {
 
     res.setHeader('Content-Type', evidence.mime_type);
     res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(evidence.file_name)}"`);
-    res.setHeader('Content-Length', evidence.file_size);
+    if (stream.byteLength) {
+      res.setHeader('Content-Length', stream.byteLength);
+    } else if (evidence.file_size) {
+      res.setHeader('Content-Length', evidence.file_size);
+    }
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
     stream.pipe(res);
   } catch (error) {

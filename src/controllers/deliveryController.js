@@ -4,7 +4,11 @@ import { sendSuccess } from '../utils/response.js';
 export async function recordDelivery(req, res, next) {
   try {
     const { dealId } = req.params;
-    const { items_json, items, dispatch_date, delivery_reference, evidence_id, evidenceId, obligation_id, notes } = req.body;
+    const { items_json, items, dispatch_date, delivery_reference, carrier, evidence_id, evidenceId, obligation_id, notes } = req.body;
+
+    const combinedNotes = carrier
+      ? (notes ? `Carrier: ${carrier} | ${notes}` : `Carrier: ${carrier}`)
+      : notes;
 
     const result = await DeliveryService.recordDelivery({
       dealId,
@@ -15,7 +19,7 @@ export async function recordDelivery(req, res, next) {
       deliveryReference: delivery_reference,
       obligationId: obligation_id,
       evidenceId: evidence_id || evidenceId || null,
-      notes
+      notes: combinedNotes
     });
 
     return sendSuccess(res, result, 201);

@@ -34,6 +34,7 @@ app.use(
   helmet({
     contentSecurityPolicy: false, // Relaxed for Swagger UI docs asset rendering
     crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' }, // Allow frontend (localhost:4200 / Vercel) to render streamed evidence photos & receipts
     frameguard: { action: 'sameorigin' },
     hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
     noSniff: true,

@@ -175,6 +175,14 @@ export class DealService {
         [versionId, dealId, effectiveTerms, creatorBusinessId]
       );
 
+      // 2b. Record Creator's initial signature on Version 1 so deal transitions to 'active' immediately upon counterparty acceptance
+      await conn.query(
+        `INSERT INTO agreement_acceptances (
+          id, version_id, business_id, user_id, accepted_at, ip_address
+        ) VALUES (?, ?, ?, ?, NOW(), NULL)`,
+        [crypto.randomUUID(), versionId, creatorBusinessId, userId]
+      );
+
       // 3. Auto-provision Delivery Obligation if expectedDeliveryDate specified
       if (expectedDeliveryDate) {
         const obligationId = crypto.randomUUID();
@@ -553,8 +561,16 @@ export class DealService {
       [dealId]
     );
 
+    // Derive seller business id so delivery timeline accurately identifies sender vs recipient
+    const derivedSellerBusinessId = deal.creator_role === 'seller'
+      ? deal.creator_business_id
+      : (deal.creator_role === 'buyer' ? deal.counterparty_business_id : deal.creator_business_id);
+
     const deliveries = deliveryRows.map(d => ({
       ...d,
+      sender_business_id: derivedSellerBusinessId,
+      tracking_ref: d.delivery_reference,
+      carrier: (d.notes && d.notes.startsWith('Carrier: ')) ? d.notes.split(' | ')[0].replace('Carrier: ', '') : (d.notes || 'Courier / Handover'),
       waybillPhotoUrl: d.evidence_id ? `/api/v1/deals/${dealId}/evidence/${d.evidence_id}/download` : null
     }));
 
@@ -717,8 +733,8 @@ export class DealService {
       FROM deals d
       LEFT JOIN businesses b1 ON d.creator_business_id = b1.id
       LEFT JOIN businesses b2 ON d.counterparty_business_id = b2.id
-      WHERE d.id = ? OR d.reference_no = ?`,
-      [dealId, dealId]
+      WHERE d.id = ? OR UPPER(d.reference_no) = UPPER(?)`,
+      [dealId.trim(), dealId.trim()]
     );
 
     if (deals.length === 0) {
@@ -813,17 +829,22 @@ export class DealService {
    * Claim an open / unclaimed deal as counterparty after reviewing public preview link (/d/:dealId)
    */
   static async claimDealForCounterparty({ dealId, businessId, userId }) {
+    const cleanRef = String(dealId || '').trim().replace(/^.*\/d\//i, '').split(/[?#]/)[0].trim();
+    if (!cleanRef) {
+      throw new AppError('Deal ID or reference number is required', 400, 'MISSING_DEAL_REF');
+    }
+
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const [deals] = await conn.query(
-        'SELECT * FROM deals WHERE id = ? OR reference_no = ? FOR UPDATE',
-        [dealId, dealId]
+        'SELECT * FROM deals WHERE id = ? OR UPPER(reference_no) = UPPER(?) FOR UPDATE',
+        [cleanRef, cleanRef]
       );
 
       if (deals.length === 0) {
-        throw new AppError('Deal not found or link has expired', 404, 'DEAL_NOT_FOUND');
+        throw new AppError('Deal not found. Check the reference number or link and try again.', 404, 'DEAL_NOT_FOUND');
       }
 
       const deal = deals[0];
@@ -831,12 +852,12 @@ export class DealService {
       // Already creator or already assigned counterparty
       if (deal.creator_business_id === businessId) {
         await conn.commit();
-        return { deal_id: deal.id, claimed: true, role: 'creator', status: deal.status };
+        return { deal_id: deal.id, reference_no: deal.reference_no, claimed: true, role: 'creator', status: deal.status };
       }
 
       if (deal.counterparty_business_id === businessId) {
         await conn.commit();
-        return { deal_id: deal.id, claimed: true, role: 'counterparty', status: deal.status };
+        return { deal_id: deal.id, reference_no: deal.reference_no, claimed: true, role: 'counterparty', status: deal.status };
       }
 
       // Guard: deal already claimed by another business
@@ -848,7 +869,7 @@ export class DealService {
         );
       }
 
-      // Only open draft / awaiting_acceptance deals can be claimed via link
+      // Only open draft / awaiting_acceptance deals can be claimed via link or reference number
       if (!['draft', 'awaiting_acceptance'].includes(deal.status)) {
         throw new AppError(
           `This agreement cannot be claimed because its status is '${deal.status}'.`,
@@ -866,31 +887,40 @@ export class DealService {
         [businessId, nextStatus, deal.id]
       );
 
+      // Reassign buyer-created delivery obligations to the joining seller
+      if (deal.creator_role === 'buyer') {
+        await conn.query(
+          `UPDATE obligations
+           SET responsible_business_id = ?, updated_at = NOW()
+           WHERE deal_id = ? AND type = 'delivery' AND responsible_business_id = ?`,
+          [businessId, deal.id, deal.creator_business_id]
+        );
+      }
+
       // Mark any pending invitations for this deal accepted
       await conn.query(
         `UPDATE deal_invitations
-         SET status = 'accepted', accepted_at = NOW()
+         SET status = 'accepted'
          WHERE deal_id = ? AND status = 'pending'`,
         [deal.id]
       );
 
-      await ActivityService.logActivity(
+      await ActivityService.logEvent(
+        deal.id,
+        userId,
+        businessId,
+        'deal.counterparty_joined',
         {
-          dealId: deal.id,
-          actorBusinessId: businessId,
-          actorUserId: userId,
-          actionType: 'COUNTERPARTY_JOINED',
-          metadata: {
-            via: 'public_deal_link',
-            previous_status: deal.status,
-            new_status: nextStatus
-          }
+          via: cleanRef.toUpperCase().startsWith('DW-DEAL-') ? 'reference_number' : 'public_deal_link',
+          reference_no: deal.reference_no,
+          previous_status: deal.status,
+          new_status: nextStatus
         },
         conn
       );
 
       await conn.commit();
-      return { deal_id: deal.id, claimed: true, role: 'counterparty', status: nextStatus };
+      return { deal_id: deal.id, reference_no: deal.reference_no, claimed: true, role: 'counterparty', status: nextStatus };
     } catch (error) {
       await conn.rollback();
       throw error;
@@ -940,6 +970,30 @@ export class DealService {
         ) VALUES (?, ?, ?, ?, ?, NOW())`,
         [nextVersionId, dealId, nextVersionNumber, termsText.trim(), businessId]
       );
+
+      // 1b. Record proposing party's acceptance on the revised version ONLY if they are the Buyer or an already-verified Seller
+      // (prevents an unverified Seller from bypassing one-time verification via terms revision)
+      const isCreatorProposer = deal.creator_business_id === businessId;
+      let proposerIsSeller = false;
+      if (deal.creator_role === 'buyer' || deal.creator_role === 'seller') {
+        proposerIsSeller = isCreatorProposer ? (deal.creator_role === 'seller') : (deal.creator_role === 'buyer');
+      }
+      let canAutoAcceptRevision = !proposerIsSeller;
+      if (proposerIsSeller) {
+        const [uRows] = await conn.query('SELECT is_biometric_verified, is_id_verified, id_status FROM users WHERE id = ?', [userId]);
+        const [bRows] = await conn.query('SELECT is_bank_verified, is_biometric_verified, id_status FROM businesses WHERE id = ?', [businessId]);
+        const bioOk = Boolean(uRows[0]?.is_biometric_verified || bRows[0]?.is_biometric_verified);
+        const idOk = Boolean(uRows[0]?.id_status === 'verified' || uRows[0]?.is_id_verified || bRows[0]?.id_status === 'verified' || bRows[0]?.is_bank_verified);
+        canAutoAcceptRevision = bioOk && idOk;
+      }
+      if (canAutoAcceptRevision) {
+        await conn.query(
+          `INSERT INTO agreement_acceptances (
+            id, version_id, business_id, user_id, accepted_at, ip_address
+          ) VALUES (?, ?, ?, ?, NOW(), NULL)`,
+          [crypto.randomUUID(), nextVersionId, businessId, userId]
+        );
+      }
 
       // 2. Update Deal current_version and reset status to 'awaiting_acceptance'
       await conn.query(
@@ -1560,12 +1614,12 @@ export class DealService {
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
-          [deal.creator_business_id, deal.counterparty_business_id]
+          [invite.creator_business_id, businessId]
         );
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
-        const recipientPhone = otherParty?.phone || deal.invited_phone;
+        const recipientPhone = otherParty?.phone || invite.invited_phone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: Partner accepted the invitation for deal "${deal.title}" (Ref: ${deal.reference_no})! View: https://www.univaswatchdog.com/deals/${invite.deal_id}`;
+          const actionMsg = `Watchdog: Partner accepted the invitation for deal "${invite.title}"! View: https://www.univaswatchdog.com/deals/${invite.deal_id}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {

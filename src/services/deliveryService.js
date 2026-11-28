@@ -150,6 +150,16 @@ export class DeliveryService {
         [status, notes ? notes.trim() : null, deliveryId]
       );
 
+      // Auto-complete delivery obligations when buyer confirms delivery received
+      if (status === 'delivered' || status === 'confirmed') {
+        await conn.query(
+          `UPDATE obligations
+           SET status = 'completed', completion_date = COALESCE(completion_date, NOW()), updated_at = NOW()
+           WHERE deal_id = ? AND type = 'delivery' AND status != 'completed'`,
+          [dealId]
+        );
+      }
+
       let eventType = 'delivery.status_updated';
       if (status === 'confirmed') eventType = 'delivery.confirmed';
       if (status === 'acknowledged_with_discrepancy') eventType = 'delivery.discrepancy_reported';

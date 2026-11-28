@@ -46,15 +46,27 @@ export async function respondToDispute(req, res, next) {
 export async function resolveDispute(req, res, next) {
   try {
     const { dealId, disputeId } = req.params;
-    const { resolution_terms, resolution_action } = req.body;
+    const {
+      resolution_terms,
+      resolution_notes,
+      resolution_action,
+      target_deal_status
+    } = req.body;
+
+    const effectiveTerms = resolution_terms || resolution_notes;
+    const effectiveAction = resolution_action || (
+      target_deal_status === 'completed'
+        ? 'complete'
+        : (target_deal_status === 'terminated' ? 'terminate' : 'resume_active')
+    );
 
     const result = await DisputeService.resolveDispute({
       dealId,
       disputeId,
       businessId: req.businessId,
       userId: req.userId,
-      resolutionTerms: resolution_terms,
-      resolutionAction: resolution_action
+      resolutionTerms: effectiveTerms,
+      resolutionAction: effectiveAction
     });
 
     return sendSuccess(res, result);

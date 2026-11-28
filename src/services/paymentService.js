@@ -267,6 +267,25 @@ export class PaymentService {
         [status, isConfirmed ? userId : null, isConfirmed ? legalStatement : null, paymentId]
       );
 
+      // Auto-complete payment obligations when full contractual amount is confirmed received
+      if (isConfirmed) {
+        const [[dealRow]] = await conn.query('SELECT amount FROM deals WHERE id = ?', [dealId]);
+        const [[sumRow]] = await conn.query(
+          `SELECT COALESCE(SUM(reported_amount), 0) AS total_confirmed
+           FROM payment_records
+           WHERE deal_id = ? AND status = 'confirmed'`,
+          [dealId]
+        );
+        if (dealRow && Number(sumRow?.total_confirmed || 0) >= Number(dealRow.amount || 0)) {
+          await conn.query(
+            `UPDATE obligations
+             SET status = 'completed', completion_date = COALESCE(completion_date, NOW()), updated_at = NOW()
+             WHERE deal_id = ? AND type = 'payment' AND status != 'completed'`,
+            [dealId]
+          );
+        }
+      }
+
       const eventType = isConfirmed ? 'payment.confirmed' : (status === 'disputed' ? 'payment.disputed' : 'payment.acknowledged');
       await ActivityService.logEvent(
         dealId,

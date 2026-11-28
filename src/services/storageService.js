@@ -356,8 +356,11 @@ export class CloudinaryStorageProvider extends StorageProvider {
     }
 
     const arrayBuffer = await res.arrayBuffer();
+    const buf = Buffer.from(arrayBuffer);
     const { Readable } = await import('stream');
-    return Readable.from(Buffer.from(arrayBuffer));
+    const stream = Readable.from(buf);
+    stream.byteLength = buf.length;
+    return stream;
   }
 
   /**

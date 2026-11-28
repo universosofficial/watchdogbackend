@@ -323,18 +323,22 @@ export class DisputeService {
       await conn.commit();
 
       try {
-        const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
-           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
-           LEFT JOIN users u ON bm.user_id = u.id
-           WHERE b.id IN (?, ?)`,
-          [deal.creator_business_id, deal.counterparty_business_id]
-        );
-        const otherParty = bizUsers.find(b => b.business_id !== businessId);
-        const recipientPhone = otherParty?.phone || deal.invited_phone;
-        if (recipientPhone) {
-          const actionMsg = `Watchdog: The dispute on deal "${deal.title}" (Ref: ${deal.reference_no}) has been marked resolved. View: https://www.univaswatchdog.com/deals/${dealId}`;
-          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+        const [dealRows] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
+        const deal = dealRows[0];
+        if (deal) {
+          const [bizUsers] = await pool.query(
+            `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+             LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
+             LEFT JOIN users u ON bm.user_id = u.id
+             WHERE b.id IN (?, ?)`,
+            [deal.creator_business_id, deal.counterparty_business_id]
+          );
+          const otherParty = bizUsers.find(b => b.business_id !== businessId);
+          const recipientPhone = otherParty?.phone || deal.invited_phone;
+          if (recipientPhone) {
+            const actionMsg = `Watchdog: The dispute on deal "${deal.title}" (Ref: ${deal.reference_no}) has been marked resolved. View: https://www.univaswatchdog.com/deals/${dealId}`;
+            SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
+          }
         }
       } catch (smsErr) {
         console.warn('[Dispute Resolved SMS Error]:', smsErr.message);
