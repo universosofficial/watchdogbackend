@@ -95,20 +95,33 @@ export async function runUp() {
       console.log(`[Migration Runner] Applying migration: ${file}...`);
       const startTime = Date.now();
 
-      try {
-        await conn.query(sqlContent);
-        await conn.query('INSERT IGNORE INTO `schema_migrations` (`migration_name`) VALUES (?)', [file]);
-        const duration = Date.now() - startTime;
-        console.log(`[Migration Runner] Successfully applied ${file} in ${duration}ms.`);
-      } catch (err) {
-        if (err.code === 'ER_DUP_FIELDNAME' || err.code === 'ER_TABLE_EXISTS_ERROR' || err.code === 'ER_DUP_KEYNAME') {
-          console.log(`[Migration Runner] Schema changes in ${file} already exist (${err.code}). Marking as applied.`);
-          await conn.query('INSERT IGNORE INTO `schema_migrations` (`migration_name`) VALUES (?)', [file]);
-        } else {
-          console.error(`[Migration Runner] Failed executing migration ${file}:`, err.message);
-          throw err;
+      // Split into individual statements so a single pre-existing column/table
+      // does not abort subsequent statements in the same migration file.
+      const cleanedSql = sqlContent
+        .split('\n')
+        .filter(line => !line.trim().startsWith('--'))
+        .join('\n');
+      const statements = cleanedSql
+        .split(';')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      for (const stmt of statements) {
+        try {
+          await conn.query(stmt);
+        } catch (err) {
+          if (err.code === 'ER_DUP_FIELDNAME' || err.code === 'ER_TABLE_EXISTS_ERROR' || err.code === 'ER_DUP_KEYNAME') {
+            console.log(`[Migration Runner] Statement in ${file} already applied (${err.code}). Continuing...`);
+          } else {
+            console.error(`[Migration Runner] Failed executing migration ${file}:`, err.message);
+            throw err;
+          }
         }
       }
+
+      await conn.query('INSERT IGNORE INTO `schema_migrations` (`migration_name`) VALUES (?)', [file]);
+      const duration = Date.now() - startTime;
+      console.log(`[Migration Runner] Successfully applied ${file} in ${duration}ms.`);
     }
 
     console.log('[Migration Runner] All migrations executed successfully.');

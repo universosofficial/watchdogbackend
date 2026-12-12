@@ -69,7 +69,7 @@ class SmsService {
   }
 
   /**
-   * Internal helper to dispatch a message via Robase REST API (POST /v1/sms/send)
+   * Internal helper to dispatch a transactional SMS via Robase REST API (POST /v1/sms/send)
    */
   static async dispatchRobaseSms(normalizedPhone, message, { label = 'SMS', throwInProd = false } = {}) {
     const { apiKey, baseUrl, senderId, isMock } = this.getRobaseConfig();
@@ -132,88 +132,138 @@ class SmsService {
   }
 
   /**
-   * Dispatches a 6-digit OTP code to the recipient's phone number via Robase.dev
-   * Supports 'registration', 'password_reset', and 'login'
+   * Dispatches a 6-digit OTP code via Robase.dev native OTP API (POST /v1/otp/send)
+   * Uses Robase's pre-approved OTP sender route so Nigerian/African OTPs deliver immediately.
+   * Supports 'registration', 'password_reset', and 'login'.
    */
   static async sendOtp(phone, purpose) {
     const validPurposes = ['registration', 'login', 'password_reset'];
     if (!validPurposes.includes(purpose)) {
-      throw new Error(`Invalid OTP purpose. Must be one of: ${validPurposes.join(', ')}`);
+      throw new AppError(`Invalid OTP purpose. Must be one of: ${validPurposes.join(', ')}`, 400, 'INVALID_OTP_PURPOSE');
     }
 
     const normalizedPhone = this.normalizePhoneNumber(phone);
     if (!normalizedPhone || normalizedPhone.length < 8) {
-      throw new Error('Invalid international phone number format. Expected format: +2348012345678 or +12125551234');
+      throw new AppError(
+        'Invalid international phone number format. Expected format: +2348012345678 or +12125551234',
+        400,
+        'INVALID_PHONE_FORMAT'
+      );
     }
 
-    // 1. Generate cryptographically strong 6-digit numeric code
+    const id = crypto.randomUUID();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const { apiKey, baseUrl, senderId, isMock } = this.getRobaseConfig();
+
+    // Live Robase.dev OTP API flow (POST /v1/otp/send)
+    if (!isMock && apiKey) {
+      let respJson = null;
+      let respText = '';
+      let response;
+      try {
+        console.log(`[Robase OTP] Dispatching ${purpose} OTP to ${normalizedPhone} via ${baseUrl}/v1/otp/send...`);
+        response = await fetch(`${baseUrl}/v1/otp/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`,
+            'Idempotency-Key': id
+          },
+          body: JSON.stringify({
+            phone_number: normalizedPhone,
+            code_length: 6,
+            ttl_seconds: 600
+          })
+        });
+
+        respText = await response.text();
+        try {
+          respJson = JSON.parse(respText);
+        } catch {
+          // Non-JSON response
+        }
+      } catch (err) {
+        console.error('[Robase OTP Network Exception]:', err.message);
+        throw new AppError(`Unable to reach SMS verification gateway: ${err.message}`, 502, 'SMS_DISPATCH_FAILED');
+      }
+
+      if (!response.ok) {
+        const errMsg =
+          respJson?.error?.message ||
+          respJson?.message ||
+          (typeof respJson?.error === 'string' ? respJson.error : null) ||
+          response.statusText;
+        console.error(`[Robase OTP Error]: HTTP ${response.status}`, respJson || respText);
+        throw new AppError(`Failed to send SMS verification code: ${errMsg}`, 502, 'SMS_DISPATCH_FAILED');
+      }
+
+      const otpId = respJson?.otp_id || respJson?.id || respJson?.data?.otp_id || respJson?.data?.id;
+      if (!otpId) {
+        console.error('[Robase OTP Unexpected Response]: Missing otp_id', respJson || respText);
+        throw new AppError('SMS gateway returned an unexpected response while sending code.', 502, 'SMS_DISPATCH_FAILED');
+      }
+
+      await pool.query(
+        `INSERT INTO otp_verifications (id, phone, otp_hash, purpose, attempts, expires_at, created_at)
+         VALUES (?, ?, ?, ?, 0, ?, NOW())`,
+        [id, normalizedPhone, `robase_otp:${otpId}`, purpose, expiresAt]
+      );
+
+      console.log(`[Robase OTP Delivered]: HTTP ${response.status} to ${normalizedPhone} (otp_id=${otpId})`);
+
+      return {
+        success: true,
+        message: `Verification code sent via SMS to ${normalizedPhone}`,
+        phone: normalizedPhone,
+        expires_in_seconds: 600,
+        provider: 'robase_otp'
+      };
+    }
+
+    // Local / Mock fallback when MOCK_SMS=true or ROBASE_API_KEY is unset
     const rawOtp = String(crypto.randomInt(100000, 1000000));
     const otpHash = await bcrypt.hash(rawOtp, 10);
-    const id = crypto.randomUUID();
 
-    // 2. Set expiry to 10 minutes from now
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    // 3. Save to otp_verifications table
     await pool.query(
       `INSERT INTO otp_verifications (id, phone, otp_hash, purpose, attempts, expires_at, created_at)
        VALUES (?, ?, ?, ?, 0, ?, NOW())`,
       [id, normalizedPhone, otpHash, purpose, expiresAt]
     );
 
-    // 4. Formulate contextual message
-    let message = '';
-    if (purpose === 'registration') {
-      message = `Your Digital Watchdog verification code is ${rawOtp}. Valid for 10 minutes. Do NOT share this code with anyone.`;
-    } else if (purpose === 'password_reset') {
-      message = `Your Digital Watchdog password reset code is ${rawOtp}. Valid for 10 minutes. Do NOT share this code with anyone.`;
-    } else {
-      message = `Your Digital Watchdog security code is ${rawOtp}. Valid for 10 minutes. Do NOT share this code with anyone.`;
-    }
-
-    const { isMock, baseUrl, senderId, apiKey } = this.getRobaseConfig();
-    if (isMock || !apiKey) {
-      console.log('================================================================');
-      console.log(`📱 [ROBASE SMS DISPATCH (MOCK / LOCAL DEV)]`);
-      console.log(`   Provider: Robase (Base URL: ${baseUrl})`);
-      console.log(`   Sender:   ${senderId}`);
-      console.log(`   To:       ${normalizedPhone}`);
-      console.log(`   OTP Code: ${rawOtp}`);
-      console.log(`   Purpose:  ${purpose}`);
-      console.log(`   Expires:  10 minutes (${expiresAt.toISOString()})`);
-      console.log(`   Message:  "${message}"`);
-      if (!apiKey || apiKey.startsWith('mock_')) {
-        console.log(`   Notice:   Set live ROBASE_API_KEY in backend/.env to send real network SMS via Robase`);
-      }
-      console.log('================================================================');
-    } else {
-      await this.dispatchRobaseSms(normalizedPhone, message, {
-        label: `${purpose} OTP`,
-        throwInProd: true
-      });
-    }
+    console.log('================================================================');
+    console.log(`📱 [ROBASE OTP DISPATCH (MOCK / LOCAL DEV)]`);
+    console.log(`   Provider: Robase (Base URL: ${baseUrl})`);
+    console.log(`   Sender:   ${senderId}`);
+    console.log(`   To:       ${normalizedPhone}`);
+    console.log(`   OTP Code: ${rawOtp}`);
+    console.log(`   Purpose:  ${purpose}`);
+    console.log(`   Expires:  10 minutes (${expiresAt.toISOString()})`);
+    console.log('================================================================');
 
     return {
       success: true,
       message: `OTP sent successfully to ${normalizedPhone}`,
       phone: normalizedPhone,
       expires_in_seconds: 600,
-      rawOtp: rawOtp
+      rawOtp
     };
   }
 
   /**
    * Verifies an OTP code against active unconsumed records
+   * Supports both Robase native OTP verification (POST /v1/otp/verify) and local mock bcrypt OTPs.
    */
   static async verifyOtp(phone, code, purpose) {
     const normalizedPhone = this.normalizePhoneNumber(phone);
 
-    if (!code || code.trim().length !== 6) {
+    if (!code || String(code).trim().length !== 6) {
       const err = new Error('Verification code must be exactly 6 digits');
       err.code = 'INVALID_OTP_FORMAT';
       err.status = 400;
       throw err;
     }
+
+    const trimmedCode = String(code).trim();
 
     // Find latest active, unconsumed OTP
     const [rows] = await pool.query(
@@ -240,13 +290,58 @@ class SmsService {
       throw err;
     }
 
-    // Verify bcrypt hash
-    const isMatch = await bcrypt.compare(code.trim(), record.otp_hash);
+    let isMatch = false;
+
+    if (record.otp_hash && record.otp_hash.startsWith('robase_otp:')) {
+      const otpId = record.otp_hash.slice('robase_otp:'.length);
+      const { apiKey, baseUrl } = this.getRobaseConfig();
+
+      let respJson = null;
+      let respText = '';
+      let response;
+      try {
+        response = await fetch(`${baseUrl}/v1/otp/verify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            otp_id: otpId,
+            code: trimmedCode
+          })
+        });
+        respText = await response.text();
+        try {
+          respJson = JSON.parse(respText);
+        } catch {
+          // Non-JSON
+        }
+      } catch (err) {
+        console.error('[Robase OTP Verify Network Exception]:', err.message);
+        throw new AppError(`Unable to verify code with SMS gateway: ${err.message}`, 502, 'OTP_VERIFY_FAILED');
+      }
+
+      if (response.ok) {
+        // Robase returns HTTP 200 on success; guard against explicit verified:false payloads
+        const explicitFalse =
+          respJson?.verified === false ||
+          respJson?.valid === false ||
+          respJson?.data?.verified === false ||
+          respJson?.data?.valid === false;
+        isMatch = !explicitFalse;
+      } else {
+        console.warn(`[Robase OTP Verify Rejected]: HTTP ${response.status}`, respJson || respText);
+        isMatch = false;
+      }
+    } else {
+      isMatch = await bcrypt.compare(trimmedCode, record.otp_hash);
+    }
 
     if (!isMatch) {
       const newAttempts = record.attempts + 1;
       await pool.query('UPDATE otp_verifications SET attempts = ? WHERE id = ?', [newAttempts, record.id]);
-      const remaining = 3 - newAttempts;
+      const remaining = Math.max(0, 3 - newAttempts);
       const err = new Error(`Invalid verification code. Attempts remaining: ${remaining}`);
       err.code = 'INVALID_OTP';
       err.status = 400;

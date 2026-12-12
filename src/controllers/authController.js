@@ -40,7 +40,7 @@ export async function requestOtp(req, res) {
       message: `Verification code sent to ${normalizedPhone}`,
       phone: normalizedPhone,
       expires_in_seconds: otpResult.expires_in_seconds,
-      ...(Boolean(process.env.DEBUG_OTP === 'true' || process.env.NODE_ENV !== 'production') && { debug_otp: otpResult.rawOtp })
+      ...(Boolean(otpResult.rawOtp && (process.env.DEBUG_OTP === 'true' || process.env.NODE_ENV !== 'production')) && { debug_otp: otpResult.rawOtp })
     });
   } catch (error) {
     console.error('[RequestOtp Error]:', error);
@@ -114,8 +114,17 @@ export async function verifyPhoneRegistration(req, res) {
   const normalizedPersona = active_persona === 'seller' ? 'seller' : 'buyer';
   const normalizedAccountType = account_type === 'individual' ? 'individual' : 'corporate';
 
-  // Only verify OTP if explicitly required by configuration
-  if (otp && process.env.REQUIRE_SMS_OTP === 'true') {
+  // Enforce 6-digit SMS OTP verification during registration (disable only if REQUIRE_SMS_OTP=false)
+  const requireSmsOtp = process.env.REQUIRE_SMS_OTP !== 'false';
+  if (requireSmsOtp) {
+    if (!otp || String(otp).trim().length !== 6) {
+      return sendError(
+        res,
+        'Please enter the 6-digit verification code sent to your phone.',
+        'OTP_REQUIRED',
+        400
+      );
+    }
     try {
       await SmsService.verifyOtp(normalizedPhone, otp, 'registration');
     } catch (err) {
