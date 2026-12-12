@@ -441,3 +441,39 @@ export async function shareDealViaEmail(req, res, next) {
     next(error);
   }
 }
+
+/**
+ * GET /api/v1/deals/:dealId/messages
+ * Chronological bilateral deal chat messages
+ */
+export async function listDealMessages(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const messages = await DealService.listDealMessages(dealId);
+    return sendSuccess(res, { count: messages.length, messages });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/deals/:dealId/messages
+ * Persist a chat message sent by either party on the deal
+ */
+export async function sendDealMessage(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const messageText = req.body?.message_text ?? req.body?.message ?? req.body?.text;
+
+    const saved = await DealService.sendDealMessage({
+      dealId,
+      businessId: req.businessId,
+      userId: req.userId,
+      messageText
+    });
+
+    return sendSuccess(res, saved, 201);
+  } catch (error) {
+    next(error);
+  }
+}

@@ -114,7 +114,7 @@ export class DealService {
 
       // 1. Identity & Persona Verification Check
       const [userRows] = await conn.query(
-        'SELECT id, phone_verified_at, nin_hash, kyc_tier, account_type, active_persona, is_id_verified FROM users WHERE id = ?',
+        'SELECT id, phone_verified_at, nin_hash, kyc_tier, account_type, active_persona, is_id_verified, id_status, is_biometric_verified FROM users WHERE id = ?',
         [userId]
       );
       const user = userRows[0];
@@ -130,8 +130,13 @@ export class DealService {
       const isPhoneVerified = !!user?.phone_verified_at;
 
       const [creatorBizRows] = await conn.query(
-        'SELECT id, name, business_tier, cac_status, entity_type FROM businesses WHERE id = ?',
+        'SELECT id, name, business_tier, cac_status, entity_type, is_bank_verified, is_biometric_verified, id_status FROM businesses WHERE id = ?',
         [creatorBusinessId]
+      );
+      const creatorBiz = creatorBizRows[0];
+      const isCreatorDualVerified = Boolean(
+        (user?.is_biometric_verified || creatorBiz?.is_biometric_verified) &&
+        (user?.id_status === 'verified' || user?.is_id_verified || creatorBiz?.id_status === 'verified' || creatorBiz?.is_bank_verified)
       );
 
       // ZERO-FRICTION DEAL CREATION:
@@ -216,14 +221,20 @@ export class DealService {
         [versionId, dealId, effectiveTerms, creatorBusinessId]
       );
 
-      // 2b. Record Creator's cryptographic acceptance on Version 1 (Section 84 Evidence Act proof)
-      const termsHashV1 = crypto.createHash('sha256').update(effectiveTerms).digest('hex');
-      await conn.query(
-        `INSERT INTO agreement_acceptances (
-          id, version_id, business_id, user_id, accepted_at, ip_address, terms_hash, user_agent
-        ) VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
-        [crypto.randomUUID(), versionId, creatorBusinessId, userId, ipAddress, termsHashV1, userAgent]
-      );
+      // 2b. Record Creator's cryptographic acceptance on Version 1 ONLY if they are the Buyer/Hirer
+      // OR an already-verified Seller/Service Provider.
+      // This ensures an unverified Service Provider / Seller who initiates a deal still completes
+      // their one-time Watchdog verification when signing, while Buyers/Hirers NEVER face verification.
+      const shouldAutoAcceptCreatorV1 = persona === 'buyer' || isCreatorDualVerified;
+      if (shouldAutoAcceptCreatorV1) {
+        const termsHashV1 = crypto.createHash('sha256').update(effectiveTerms).digest('hex');
+        await conn.query(
+          `INSERT INTO agreement_acceptances (
+            id, version_id, business_id, user_id, accepted_at, ip_address, terms_hash, user_agent
+          ) VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
+          [crypto.randomUUID(), versionId, creatorBusinessId, userId, ipAddress, termsHashV1, userAgent]
+        );
+      }
 
       // 3. Auto-provision Delivery / Service Completion Obligation if expectedDeliveryDate specified
       if (expectedDeliveryDate) {
@@ -663,6 +674,9 @@ export class DealService {
       [dealId]
     );
 
+    // Fetch persistent bilateral chat messages
+    const messages = await DealService.listDealMessages(dealId);
+
     // Fetch evidence records (including pre-payment baseline proof)
     const [evidenceRows] = await pool.query(
       `SELECT id, obligation_id, submitted_by_business_id, file_name, file_size, mime_type, verification_tier, notes, created_at
@@ -802,8 +816,106 @@ export class DealService {
       payments,
       deliveries,
       disputes,
-      evidence
+      evidence,
+      messages
     };
+  }
+
+  /**
+   * Fetch all persistent chat messages for a deal in chronological order
+   */
+  static async listDealMessages(dealId) {
+    try {
+      const [rows] = await pool.query(
+        `SELECT
+          m.id,
+          m.deal_id,
+          m.sender_user_id,
+          m.sender_business_id,
+          m.message_text,
+          m.created_at,
+          u.full_name AS sender_user_name,
+          b.name AS sender_business_name
+         FROM deal_messages m
+         LEFT JOIN users u ON m.sender_user_id = u.id
+         LEFT JOIN businesses b ON m.sender_business_id = b.id
+         WHERE m.deal_id = ?
+         ORDER BY m.created_at ASC`,
+        [dealId]
+      );
+      return rows;
+    } catch (err) {
+      if (err?.code === 'ER_NO_SUCH_TABLE') return [];
+      throw err;
+    }
+  }
+
+  /**
+   * Persist a bilateral chat message on a deal and record it in the immutable audit timeline
+   */
+  static async sendDealMessage({ dealId, businessId, userId, messageText }) {
+    const cleanText = String(messageText || '').trim();
+    if (!cleanText) {
+      throw new AppError('Message cannot be empty', 400, 'EMPTY_MESSAGE');
+    }
+    if (cleanText.length > 2000) {
+      throw new AppError('Message is too long (maximum 2,000 characters)', 400, 'MESSAGE_TOO_LONG');
+    }
+
+    const [deals] = await pool.query('SELECT id, status FROM deals WHERE id = ?', [dealId]);
+    if (deals.length === 0) {
+      throw new AppError('Deal not found', 404, 'DEAL_NOT_FOUND');
+    }
+
+    const messageId = crypto.randomUUID();
+    const conn = await getConnection();
+    try {
+      await conn.beginTransaction();
+
+      await conn.query(
+        `INSERT INTO deal_messages (id, deal_id, sender_user_id, sender_business_id, message_text, created_at)
+         VALUES (?, ?, ?, ?, ?, NOW())`,
+        [messageId, dealId, userId, businessId, cleanText]
+      );
+
+      await ActivityService.logEvent(
+        dealId,
+        userId,
+        businessId,
+        'deal.message_sent',
+        {
+          message_id: messageId,
+          preview: cleanText.slice(0, 120)
+        },
+        conn
+      );
+
+      await conn.commit();
+
+      const [rows] = await pool.query(
+        `SELECT
+          m.id,
+          m.deal_id,
+          m.sender_user_id,
+          m.sender_business_id,
+          m.message_text,
+          m.created_at,
+          u.full_name AS sender_user_name,
+          b.name AS sender_business_name
+         FROM deal_messages m
+         LEFT JOIN users u ON m.sender_user_id = u.id
+         LEFT JOIN businesses b ON m.sender_business_id = b.id
+         WHERE m.id = ?`,
+        [messageId]
+      );
+
+      return rows[0];
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   /**
@@ -1217,14 +1329,6 @@ export class DealService {
       );
     }
 
-    if (!deal.counterparty_business_id) {
-      throw new AppError(
-        'Cannot accept terms until a counterparty business has joined the deal',
-        400,
-        'COUNTERPARTY_NOT_LINKED'
-      );
-    }
-
     // Verify caller business is a legitimate party
     const isCreator = deal.creator_business_id === businessId;
     const isCounterparty = deal.counterparty_business_id === businessId;
@@ -1233,20 +1337,18 @@ export class DealService {
       throw new AppError('Your business is not a recognized party to this deal', 403, 'FORBIDDEN');
     }
 
-    // 1. Seller-Only One-Time Watchdog Verification Gate on Deal Acceptance
-    // Resolve per-deal Seller vs Buyer deterministically via deal.creator_role (fallback to active_persona for legacy rows).
-    // Buyers never face identity verification prompts; Sellers verify once on first acceptance and stay verified across Watchdog.
+    // 1. Seller / Service-Provider-Only One-Time Watchdog Verification Gate on Deal Acceptance
+    // Resolve per-deal Seller/Provider vs Buyer/Hirer deterministically via DealService.resolveDealRoles.
+    // Buyers and Clients (who are hiring a service) NEVER face identity verification prompts.
+    // Only Sellers and Service Providers (who are providing the product or service) verify once on first acceptance.
     const [userRows] = await pool.query(
       'SELECT id, phone_verified_at, is_biometric_verified, is_id_verified, id_status, account_type, active_persona FROM users WHERE id = ?',
       [userId]
     );
     const user = userRows[0];
-    let isCallerSeller;
-    if (deal.creator_role === 'buyer' || deal.creator_role === 'seller') {
-      isCallerSeller = isCreator ? (deal.creator_role === 'seller') : (deal.creator_role === 'buyer');
-    } else {
-      isCallerSeller = user?.active_persona !== 'buyer';
-    }
+    const roles = DealService.resolveDealRoles(deal, businessId);
+    const isCallerSeller = roles.callerDealRole === 'seller';
+    const isServiceDeal = deal.deal_type === 'service';
 
     if (isCallerSeller) {
       const [callerBizRows] = await pool.query(
@@ -1260,7 +1362,9 @@ export class DealService {
 
       if (!isCompleteVerified) {
         throw new AppError(
-          'Complete your one-time Watchdog seller verification (Face check + Government ID) to accept and sign this deal.',
+          isServiceDeal
+            ? 'Complete your one-time Watchdog service provider verification (Face check + Government ID) to accept and sign this deal.'
+            : 'Complete your one-time Watchdog seller verification (Face check + Government ID) to accept and sign this deal.',
           403,
           'VERIFICATION_REQUIRED'
         );
@@ -1335,8 +1439,10 @@ export class DealService {
 
       const acceptedBusinessIds = new Set(acceptances.map(a => a.business_id));
       const hasCreatorAccepted = acceptedBusinessIds.has(deal.creator_business_id);
-      const hasCounterpartyAccepted = acceptedBusinessIds.has(deal.counterparty_business_id);
-      const fullyAccepted = hasCreatorAccepted && hasCounterpartyAccepted;
+      const hasCounterpartyAccepted = Boolean(
+        deal.counterparty_business_id && acceptedBusinessIds.has(deal.counterparty_business_id)
+      );
+      const fullyAccepted = Boolean(deal.counterparty_business_id && hasCreatorAccepted && hasCounterpartyAccepted);
 
       let dealStatus = deal.status;
 

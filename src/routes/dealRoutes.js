@@ -18,7 +18,9 @@ import {
   getDealReviews,
   claimDeal,
   shareDealViaSms,
-  shareDealViaEmail
+  shareDealViaEmail,
+  listDealMessages,
+  sendDealMessage
 } from '../controllers/dealController.js';
 import {
   createObligation,
@@ -90,6 +92,8 @@ router.post('/:dealId/invite', requireDealAccess, sendInvitation);
 router.post('/:dealId/share/sms', requireDealAccess, shareDealViaSms);
 router.post('/:dealId/share/email', requireDealAccess, shareDealViaEmail);
 router.get('/:dealId/activity', requireDealAccess, getDealActivity);
+router.get('/:dealId/messages', requireDealAccess, listDealMessages);
+router.post('/:dealId/messages', requireDealAccess, sendDealMessage);
 router.get('/:dealId/audit-chain/verify', requireDealAccess, verifyAuditChain);
 router.post('/:dealId/complete', requireDealAccess, idempotency(), completeDeal);
 router.post('/:dealId/transition', requireDealAccess, idempotency(), transitionDealStatus);
