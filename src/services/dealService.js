@@ -274,17 +274,19 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [creatorBusinessId, counterpartyBusinessId]
         );
+        const creatorParty = bizUsers.find(b => b.business_id === creatorBusinessId);
         const otherParty = bizUsers.find(b => b.business_id !== creatorBusinessId);
+        const creatorName = SmsService.formatActorName(creatorParty);
         const recipientPhone = targetPhone || otherParty?.phone || invitedPhone;
         if (recipientPhone) {
-          const appBaseUrl = process.env.APP_BASE_URL || 'https://www.univaswatchdog.com';
-          const actionMsg = `Watchdog: You have been invited to deal "${title.trim()}" (Ref: ${referenceNo}). Review & sign: ${appBaseUrl}/d/${dealId}`;
+          const dealUrl = SmsService.buildPublicUrl(`/d/${dealId}`);
+          const actionMsg = `${creatorName} created a deal with you on Digital Watchdog for "${title.trim()}" (Ref: ${referenceNo}). Review the deal details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -1042,16 +1044,19 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [deal.creator_business_id, deal.counterparty_business_id]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: An amendment (v${nextVersionNumber}) was proposed for deal "${deal.title}" (Ref: ${deal.reference_no}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+          const actionMsg = `${actorName} updated the terms (v${nextVersionNumber}) on your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). Review details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -1254,18 +1259,21 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [deal.creator_business_id, deal.counterparty_business_id]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
+          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
           const actionMsg = dealStatus === 'active'
-            ? `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now signed by both parties and active! View: https://www.univaswatchdog.com/deals/${dealId}`
-            : `Watchdog: Your partner has signed deal "${deal.title}" (Ref: ${deal.reference_no}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+            ? `${actorName} signed your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). Both parties have now agreed. View record: ${dealUrl}`
+            : `${actorName} signed your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). Review the deal details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -1437,16 +1445,19 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [deal.creator_business_id, deal.counterparty_business_id]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now signed and active! View: https://www.univaswatchdog.com/deals/${dealId}`;
+          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+          const actionMsg = `${actorName} accepted your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). View record: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -1523,16 +1534,19 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [deal.creator_business_id, deal.counterparty_business_id]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: You have been invited to sign deal "${deal.title}" (Ref: ${deal.reference_no}). Review & sign: https://www.univaswatchdog.com/deals/${dealId}`;
+          const dealUrl = SmsService.buildPublicUrl(`/d/${dealId}`);
+          const actionMsg = `${actorName} created a deal with you on Digital Watchdog for "${deal.title}" (Ref: ${deal.reference_no}). Review the deal details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -1633,16 +1647,19 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [invite.creator_business_id, businessId]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || invite.invited_phone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: Partner accepted the invitation for deal "${invite.title}"! View: https://www.univaswatchdog.com/deals/${invite.deal_id}`;
+          const dealUrl = SmsService.buildPublicUrl(`/deals/${invite.deal_id}`);
+          const actionMsg = `${actorName} joined your Digital Watchdog deal "${invite.title}". View details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -1809,20 +1826,23 @@ export class DealService {
       // Automated Milestone Notification via SMS
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [deal.creator_business_id, deal.counterparty_business_id]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
+          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
           const actionMsg = targetStatus === 'completed'
-            ? `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now marked completed! View your deal certificate: https://www.univaswatchdog.com/deals/${dealId}`
+            ? `${actorName} marked your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}) as completed. View your summary: ${dealUrl}`
             : (targetStatus === 'active'
-                ? `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) is now signed and active! View: https://www.univaswatchdog.com/deals/${dealId}`
-                : `Watchdog: Deal "${deal.title}" (Ref: ${deal.reference_no}) status changed to "${targetStatus}". View: https://www.univaswatchdog.com/deals/${dealId}`);
+                ? `${actorName} updated your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}) to active. View details: ${dealUrl}`
+                : `${actorName} updated your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}) status to ${targetStatus}. View details: ${dealUrl}`);
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {

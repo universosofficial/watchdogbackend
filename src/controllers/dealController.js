@@ -386,14 +386,15 @@ export async function shareDealViaSms(req, res, next) {
     const deal = dealDetails.deal;
     const creator = dealDetails.participants.creator;
 
-    const appBaseUrl = process.env.APP_BASE_URL || 'https://www.univaswatchdog.com';
-    const link = `${appBaseUrl}/d/${deal.id}`;
+    const link = SmsService.buildPublicUrl(`/d/${deal.id}`);
+    const senderName = (req.user?.full_name || creator?.name || 'Your trading partner').trim();
 
     const sent = await SmsService.sendDealInviteSms({
       phone,
+      dealId: deal.id,
       dealTitle: deal.title,
       dealRef: deal.reference_no,
-      creatorName: creator.name || 'Trading Partner',
+      creatorName: senderName,
       link
     });
 

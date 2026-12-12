@@ -360,6 +360,35 @@ class SmsService {
   }
 
   /**
+   * Builds a canonical univaswatchdog.com link for SMS messages (Robase spam-screening compliant:
+   * always stays on univaswatchdog.com and never uses link shorteners or localhost).
+   */
+  static buildPublicUrl(pathname = '/') {
+    const cleanPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
+    const configured = process.env.SMS_PUBLIC_BASE_URL || process.env.APP_BASE_URL || '';
+    try {
+      if (configured) {
+        const parsed = new URL(configured);
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'univaswatchdog.com' || host === 'www.univaswatchdog.com') {
+          return `https://${host}${cleanPath}`;
+        }
+      }
+    } catch {
+      // Fallback to canonical domain
+    }
+    return `https://univaswatchdog.com${cleanPath}`;
+  }
+
+  /**
+   * Formats the sender's display name for personalized, non-spam transactional SMS.
+   */
+  static formatActorName(actor, fallback = 'Your trading partner') {
+    const raw = (actor?.full_name || actor?.name || '').trim();
+    return raw || fallback;
+  }
+
+  /**
    * Send arbitrary transactional SMS notification via Robase.dev
    */
   static async sendSms(phone, message) {
@@ -375,10 +404,14 @@ class SmsService {
 
   /**
    * Dispatch Deal Invitation SMS to Counterparty via Robase.dev
+   * Follows Robase anti-spam guidelines: names sender, explains context, calm tone, univaswatchdog.com link only.
    */
-  static async sendDealInviteSms({ phone, dealTitle, dealRef, creatorName, link }) {
-    const cleanName = creatorName || 'A trading partner';
-    const message = `Digital Watchdog: ${cleanName} invited you to review and seal terms for "${dealTitle}" (Ref: ${dealRef}). View agreement here: ${link}`;
+  static async sendDealInviteSms({ phone, dealTitle, dealRef, creatorName, link, dealId }) {
+    const cleanName = (creatorName || 'Your trading partner').trim();
+    const safeLink = dealId
+      ? this.buildPublicUrl(`/d/${dealId}`)
+      : (link && /^https:\/\/(www\.)?univaswatchdog\.com\//i.test(link) ? link : this.buildPublicUrl('/'));
+    const message = `${cleanName} created a deal with you on Digital Watchdog for "${dealTitle}" (Ref: ${dealRef}). Review the deal details: ${safeLink}`;
     return this.sendSms(phone, message);
   }
 }

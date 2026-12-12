@@ -156,16 +156,19 @@ export class PaymentService {
 
       try {
         const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
            LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
            LEFT JOIN users u ON bm.user_id = u.id
            WHERE b.id IN (?, ?)`,
           [deal.creator_business_id, deal.counterparty_business_id]
         );
+        const actorParty = bizUsers.find(b => b.business_id === businessId);
         const otherParty = bizUsers.find(b => b.business_id !== businessId);
+        const actorName = SmsService.formatActorName(actorParty);
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
-          const actionMsg = `Watchdog: Payment recorded for deal "${deal.title}" (Amount: ${repAmount.toLocaleString()} ${currency || deal.currency}). Please verify your bank account and confirm receipt: https://www.univaswatchdog.com/deals/${dealId}`;
+          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+          const actionMsg = `${actorName} logged a payment receipt of ${repAmount.toLocaleString()} ${currency || deal.currency} on your Digital Watchdog deal "${deal.title}". View details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -311,17 +314,20 @@ export class PaymentService {
         if (dealRows.length > 0) {
           const d = dealRows[0];
           const [bizUsers] = await pool.query(
-            `SELECT b.id AS business_id, b.name, u.phone FROM businesses b
+            `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
              LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
              LEFT JOIN users u ON bm.user_id = u.id
              WHERE b.id IN (?, ?)`,
             [d.creator_business_id, d.counterparty_business_id]
           );
+          const actorParty = bizUsers.find(b => b.business_id === businessId);
           const otherParty = bizUsers.find(b => b.business_id !== businessId);
+          const actorName = SmsService.formatActorName(actorParty);
           const recipientPhone = otherParty?.phone || d.invited_phone;
           if (recipientPhone) {
             const statusLabel = status === 'confirmed' ? 'confirmed received' : (status === 'disputed' ? 'disputed' : status);
-            const actionMsg = `Watchdog: Payment of ${payment.reported_amount} ${payment.currency} for deal "${d.title}" was ${statusLabel}. View: https://www.univaswatchdog.com/deals/${dealId}`;
+            const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+            const actionMsg = `${actorName} marked the payment of ${payment.reported_amount} ${payment.currency} on your Digital Watchdog deal "${d.title}" as ${statusLabel}. View details: ${dealUrl}`;
             SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
           }
         }
