@@ -1,3 +1,4 @@
+import pool from '../config/db.js';
 import KycService from '../services/integrations/kycService.js';
 import DojahService from '../services/integrations/dojahService.js';
 import TrustRadarService from '../services/trustRadarService.js';
@@ -96,13 +97,28 @@ export async function anchorBankAccount(req, res, next) {
  */
 export async function verifyBiometricLiveness(req, res, next) {
   try {
-    const { selfie_image, id_photo, selfieImageBase64, idPhotoBase64 } = req.body;
+    const { selfie_image, id_photo, selfieImageBase64, idPhotoBase64, biometric_consent } = req.body;
     const selfie = selfie_image || selfieImageBase64;
     const idPhoto = id_photo || idPhotoBase64;
+
+    if (biometric_consent === false) {
+      return sendError(
+        res,
+        'Explicit biometric processing consent is required under the Nigeria Data Protection Act (NDPA) before completing a face check.',
+        'BIOMETRIC_CONSENT_REQUIRED',
+        400
+      );
+    }
 
     if (!selfie) {
       return sendError(res, 'Selfie snapshot image (Base64) is required for biometric liveness check.', 'MISSING_IMAGE', 400);
     }
+
+    // Record timestamped NDPA biometric consent on users table
+    await pool.query(
+      'UPDATE users SET biometric_consent_at = COALESCE(biometric_consent_at, NOW()) WHERE id = ?',
+      [req.userId]
+    ).catch(() => {});
 
     const result = await DojahService.performLivenessCheck({
       selfieImageBase64: selfie,
@@ -178,7 +194,16 @@ export async function getTrustRadar(req, res, next) {
  */
 export async function uploadGovernmentId(req, res, next) {
   try {
-    const { id_type, id_number, id_document_url, document_file, notes } = req.body;
+    const { id_type, id_number, id_document_url, document_file, notes, identity_consent } = req.body;
+
+    if (identity_consent === false || identity_consent === 'false') {
+      return sendError(
+        res,
+        'Explicit identity verification consent is required under the Nigeria Data Protection Act (NDPA) before uploading a Government ID.',
+        'IDENTITY_CONSENT_REQUIRED',
+        400
+      );
+    }
 
     if (!id_type || !id_number) {
       return sendError(res, 'Government ID type and ID number are required.', 'MISSING_FIELDS', 400);
@@ -187,13 +212,13 @@ export async function uploadGovernmentId(req, res, next) {
     let documentUrl = null;
     let documentHash = null;
 
-    // 1. Handle Multipart File Upload (Preferred)
+    // NDPA PRIVACY SAFEGUARD: Always store Government ID scans in PRIVATE authenticated storage (isPublic = false) — NEVER public URLs!
     if (req.file && req.file.buffer) {
       documentHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
-      const uploadResult = await storageService.saveFile(req.file, 'kyc_ids', true);
-      documentUrl = uploadResult.secureUrl || uploadResult.filePath;
+      const uploadResult = await storageService.saveFile(req.file, 'kyc_ids', false);
+      documentUrl = uploadResult.filePath;
     } else {
-      // 2. Handle Base64 Data URL fallback cleanly by converting to Buffer & saving via storageService
+      // 2. Handle Base64 Data URL fallback cleanly by converting to Buffer & saving privately via storageService
       const rawDoc = id_document_url || document_file || null;
       if (rawDoc && typeof rawDoc === 'string' && rawDoc.startsWith('data:')) {
         const match = rawDoc.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/);
@@ -216,8 +241,8 @@ export async function uploadGovernmentId(req, res, next) {
           mimetype: mimeType,
           buffer,
           size: buffer.length
-        }, 'kyc_ids', true);
-        documentUrl = uploadResult.secureUrl || uploadResult.filePath;
+        }, 'kyc_ids', false);
+        documentUrl = uploadResult.filePath;
       } else if (rawDoc && typeof rawDoc === 'string' && /^https?:\/\//i.test(rawDoc)) {
         documentUrl = rawDoc;
       }

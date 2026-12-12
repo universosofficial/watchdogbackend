@@ -5,8 +5,8 @@ export async function initiateCurePeriod(req, res, next) {
   try {
     const { dealId } = req.params;
     const { reason, obligationId } = req.body;
-    const businessId = req.business.id;
-    const userId = req.user.id;
+    const businessId = req.businessId;
+    const userId = req.userId || req.user?.id;
 
     const result = await EnforcementService.initiateCurePeriod({
       dealId,
@@ -26,8 +26,8 @@ export async function resolveCure(req, res, next) {
   try {
     const { dealId } = req.params;
     const { resolutionNotes } = req.body;
-    const businessId = req.business.id;
-    const userId = req.user.id;
+    const businessId = req.businessId;
+    const userId = req.userId || req.user?.id;
 
     const result = await EnforcementService.resolveCure({
       dealId,
@@ -45,8 +45,8 @@ export async function resolveCure(req, res, next) {
 export async function escalateToBlacklist(req, res, next) {
   try {
     const { dealId } = req.params;
-    const businessId = req.business.id;
-    const userId = req.user.id;
+    const businessId = req.businessId;
+    const userId = req.userId || req.user?.id;
 
     const result = await EnforcementService.escalateToBlacklistAndDossier({
       dealId,
@@ -54,7 +54,7 @@ export async function escalateToBlacklist(req, res, next) {
       userId
     });
 
-    return sendSuccess(res, result, 201);
+    return sendSuccess(res, result, 200);
   } catch (err) {
     next(err);
   }

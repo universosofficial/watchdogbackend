@@ -60,12 +60,16 @@ export async function authenticate(req, res, next) {
 
     // Verify user exists and is active in database
     const [users] = await pool.query(
-      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier FROM users WHERE id = ?',
+      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier, is_active FROM users WHERE id = ?',
       [decoded.userId]
     );
 
     if (users.length === 0) {
       return sendError(res, 'User record associated with this token does not exist', 'USER_NOT_FOUND', 401);
+    }
+
+    if (users[0].is_active === 0 || users[0].is_active === false) {
+      return sendError(res, 'This account has been deactivated.', 'ACCOUNT_DEACTIVATED', 403);
     }
 
     // Attach contextual information to the request

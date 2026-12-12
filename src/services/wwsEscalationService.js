@@ -120,9 +120,9 @@ export class WwsEscalationService {
       escalated_by: userEmail || userName || `admin-${userId.substring(0, 8)}`,
       escalated_at: escalatedAt,
       escalation_reason: escalationReason.trim(),
-      incident_category: incidentCategory || (dispute ? dispute.category : 'escrow_diversion'),
-      incident_summary: dispute && dispute.description ? dispute.description.substring(0, 255) : `Dispute escalated on milestone deal ${deal.reference_no || deal.id}`,
-      incident_details: dispute && dispute.description ? dispute.description : `Breach of contract covenants without rectification. Total transaction volume: ${deal.total_amount || 0} ${deal.currency || 'NGN'}.`,
+      incident_category: incidentCategory || (dispute ? dispute.category : 'commercial_dispute'),
+      incident_summary: dispute && dispute.description ? dispute.description.substring(0, 255) : `Dispute record referred on deal ${deal.reference_no || deal.id}`,
+      incident_details: dispute && dispute.description ? dispute.description : `Documented commercial dispute record. Total stated deal value: ${deal.amount || 0} ${deal.currency || 'NGN'}.`,
       evidence_references: sanitizedEvidence,
       approved_shared_fields: approvedSharedFieldsList,
       source_status: dispute ? (dispute.status || 'open') : (deal.cure_status || deal.status),
@@ -132,7 +132,10 @@ export class WwsEscalationService {
     };
 
     // 7. HMAC-SHA256 Signatures & Mutual Authentication
-    const secret = process.env.DIGITAL_WATCHDOG_HMAC_SECRET || 'dw_wws_shared_hmac_secret_2026_prod_token_sig';
+    const secret = process.env.DIGITAL_WATCHDOG_HMAC_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'dev_wws_hmac_secret_local_only');
+    if (!secret) {
+      throw new AppError('External escalation HMAC signing secret is not configured.', 503, 'WWS_NOT_CONFIGURED');
+    }
     const rawPayload = JSON.stringify(eventPayload);
     const stringToSign = `${timestamp}.${rawPayload}`;
     const hmacSignature = crypto.createHmac('sha256', secret).update(stringToSign).digest('hex');
@@ -238,11 +241,16 @@ export class WwsEscalationService {
     }
 
     // Verify HMAC
-    const secret = process.env.DIGITAL_WATCHDOG_HMAC_SECRET || 'dw_wws_shared_hmac_secret_2026_prod_token_sig';
+    const secret = process.env.DIGITAL_WATCHDOG_HMAC_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'dev_wws_hmac_secret_local_only');
+    if (!secret) {
+      throw new AppError('External callback signing secret is not configured.', 503, 'WWS_NOT_CONFIGURED');
+    }
     const rawPayload = typeof body === 'string' ? body : JSON.stringify(body);
     const expected = crypto.createHmac('sha256', secret).update(`${timestamp}.${rawPayload}`).digest('hex');
 
-    if (!crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) {
+    const sigBuf = Buffer.from(String(signature), 'hex');
+    const expBuf = Buffer.from(expected, 'hex');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       throw new AppError('Invalid WWS callback signature', 401, 'INVALID_SIGNATURE');
     }
 

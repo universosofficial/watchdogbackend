@@ -265,6 +265,18 @@ export class DisputeService {
       throw new AppError('Dispute not found on this deal', 404, 'DISPUTE_NOT_FOUND');
     }
 
+    const dispute = disputes[0];
+
+    // EVIDENTIARY INTEGRITY SAFEGUARD: Prevent an accused counterparty from unilaterally closing the complainant's dispute.
+    // Only the party who opened the issue may mark it resolved/withdrawn; the respondent must use Respond to propose a resolution.
+    if (dispute.raised_by_business_id && dispute.raised_by_business_id !== businessId) {
+      throw new AppError(
+        'Only the party who reported this issue can mark it resolved. Please submit a response or proposed solution for them to confirm.',
+        403,
+        'FORBIDDEN_DISPUTE_RESOLUTION'
+      );
+    }
+
     const conn = await getConnection();
     try {
       await conn.beginTransaction();

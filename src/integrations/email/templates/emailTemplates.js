@@ -30,15 +30,16 @@ export function baseEmailWrapper(title, contentHtml) {
 <body>
   <div class="container">
     <div class="header">
-      <div class="logo-badge">DIGITAL WATCHDOG • B2B ESCROW</div>
+      <div class="logo-badge">WATCHDOG &bull; DIRECT DEAL DOCUMENTATION</div>
       <h1>${title}</h1>
     </div>
     <div class="body">
       ${contentHtml}
     </div>
     <div class="footer">
-      This is an automated notification from Digital Watchdog Enterprise Escrow System.<br>
-      Cryptographically signed audit logs • Multi-tenant B2B milestone engine.
+      Automated notification from Watchdog by Univasos (Non-Custodial Deal Recordkeeping Platform).<br>
+      Watchdog never holds, stores, or transfers money. Payments move directly between buyer and seller.<br>
+      Timestamped SHA-256 audit trail &bull; <a href="https://app.watchdog.univasos.com/terms" style="color:#64748B;">Terms</a> &bull; <a href="https://app.watchdog.univasos.com/privacy" style="color:#64748B;">Privacy</a>
     </div>
   </div>
 </body>
@@ -49,16 +50,16 @@ export function dealInvitationTemplate({ deal, creatorBiz, recipientName, action
   const amountStr = `${deal.currency === 'USD' ? '$' : '₦'}${Number(deal.amount).toLocaleString()}`;
   const content = `
     <p>Hello <strong>${recipientName || 'Partner'}</strong>,</p>
-    <p><strong>${creatorBiz.name}</strong> has invited your company to participate in a verified B2B escrow contract on Digital Watchdog.</p>
+    <p><strong>${creatorBiz.name}</strong> has invited you to review and sign a direct-transfer deal record on Watchdog.</p>
     
     <div class="card-meta">
-      <div class="meta-row"><span class="meta-label">Contract Reference:</span> <span class="meta-val">#${deal.reference_no}</span></div>
-      <div class="meta-row"><span class="meta-label">Contract Title:</span> <span class="meta-val">${deal.title}</span></div>
-      <div class="meta-row"><span class="meta-label">Agreed Escrow Value:</span> <span class="meta-val">${amountStr}</span></div>
-      <div class="meta-row"><span class="meta-label">Protection Tier:</span> <span class="meta-val">Dual-Signature Milestone Escrow</span></div>
+      <div class="meta-row"><span class="meta-label">Deal Reference:</span> <span class="meta-val">#${deal.reference_no}</span></div>
+      <div class="meta-row"><span class="meta-label">Deal Title:</span> <span class="meta-val">${deal.title}</span></div>
+      <div class="meta-row"><span class="meta-label">Agreed Price:</span> <span class="meta-val">${amountStr}</span></div>
+      <div class="meta-row"><span class="meta-label">Settlement Model:</span> <span class="meta-val">Direct Bank Transfer (Non-Custodial &middot; 0% Fee)</span></div>
     </div>
 
-    <p>Both companies must digitally sign this exact agreement before work and payments unlock.</p>
+    <p>Both parties must review and sign these exact terms to lock the deal record. Watchdog records proof and timestamps only and never holds funds.</p>
 
     <div style="text-align: center; margin: 1.5rem 0;">
       <a href="${actionUrl}" class="btn btn-emerald" style="color: #ffffff;">✍️ 1-Click Review & Sign Agreement</a>

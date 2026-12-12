@@ -88,12 +88,25 @@ export async function verifyPhoneRegistration(req, res) {
     default_currency = 'NGN', 
     active_persona = 'buyer', 
     business_name, 
-    account_type = 'individual' 
+    account_type = 'individual',
+    terms_accepted
   } = req.body;
 
   if (!phone) {
     return sendError(res, 'Phone number is required', 'MISSING_FIELDS', 400);
   }
+
+  // Clickwrap legal enforcement: explicitly reject registration if terms_accepted is false
+  if (terms_accepted === false) {
+    return sendError(
+      res,
+      'You must accept the Watchdog Terms of Service and Privacy Policy to create an account.',
+      'TERMS_ACCEPTANCE_REQUIRED',
+      400
+    );
+  }
+
+  const termsAcceptedIp = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || null;
 
   const normalizedPhone = SmsService.normalizePhoneNumber(phone);
   const normalizedCountry = (country_code || 'NG').toUpperCase();
@@ -125,14 +138,14 @@ export async function verifyPhoneRegistration(req, res) {
     const assignedEmail = `${normalizedPhone.replace(/[^0-9]/g, '')}@phone.digitalwatchdog.ng`;
     const userFullName = (full_name || 'Account User').trim();
 
-    // 1. Insert user with phone auth, selected persona, and terms & privacy acceptance
+    // 1. Insert user with phone auth, selected persona, and timestamped clickwrap Terms & Privacy acceptance
     await conn.query(
       `INSERT INTO users (
         id, email, password_hash, full_name, account_type, phone, 
         country_code, default_currency, active_persona, is_id_verified,
-        phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version,
+        phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version, terms_accepted_ip,
         kyc_tier, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, NOW(), NOW(), NOW(), '1.0', 'tier_1', NOW(), NOW())`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, NOW(), NOW(), NOW(), '2.0', ?, 'tier_1', NOW(), NOW())`,
       [
         userId, 
         assignedEmail, 
@@ -142,7 +155,8 @@ export async function verifyPhoneRegistration(req, res) {
         normalizedPhone,
         normalizedCountry,
         normalizedCurrency,
-        normalizedPersona
+        normalizedPersona,
+        termsAcceptedIp
       ]
     );
 
@@ -270,7 +284,7 @@ export async function loginPhone(req, res) {
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at,
               id_type, id_number, id_status, id_verified_at,
-              nin_hash, kyc_tier, country_code, default_currency, 
+              nin_hash, kyc_tier, is_active, country_code, default_currency, 
               active_persona, is_id_verified 
        FROM users WHERE phone = ?`,
       [normalizedPhone]
@@ -281,6 +295,10 @@ export async function loginPhone(req, res) {
     }
 
     const user = users[0];
+
+    if (user.is_active === 0 || user.is_active === false) {
+      return sendError(res, 'This account has been deactivated. Contact privacy@univaswatchdog.com for assistance.', 'ACCOUNT_DEACTIVATED', 403);
+    }
 
     const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
@@ -1075,20 +1093,86 @@ export async function deleteAccount(req, res) {
     }
 
     const timestamp = Date.now();
+    // NDPA 2023 Right to Erasure balanced with statutory contract-record retention:
+    // Deactivate account and scrub optional PII/ID artifacts while preserving bilateral deal records required by law.
     await pool.query(
       `UPDATE users 
        SET is_active = 0, 
-           email = CONCAT(COALESCE(email, 'user'), '_deleted_', ?),
-           phone = CONCAT(COALESCE(phone, 'phone'), '_del_', ?),
+           email = CONCAT('deleted_', ?, '@erased.univaswatchdog.com'),
+           phone = CONCAT('del_', ?),
+           avatar_url = NULL,
+           id_number = NULL,
+           id_document_url = NULL,
            updated_at = NOW() 
        WHERE id = ?`,
       [timestamp, timestamp, userId]
     );
 
-    res.clearCookie('token');
-    return sendSuccess(res, { message: 'Account deactivated successfully' }, 200);
+    clearAuthCookie(res);
+    return sendSuccess(res, {
+      message: 'Account deactivated and personal verification artifacts scrubbed. Sealed bilateral deal records are retained strictly for evidentiary integrity as required by law.'
+    }, 200);
   } catch (err) {
     console.error('[DeleteAccount Error]:', err);
     return sendError(res, 'Failed deleting account', 'INTERNAL_ERROR', 500);
+  }
+}
+
+/**
+ * GET /api/v1/auth/data-export
+ * NDPA 2023 Sections 34 & 38 — Right of Access & Data Portability
+ * Returns a structured, masked JSON export of the authenticated user's personal & deal records.
+ */
+export async function exportUserData(req, res) {
+  const userId = req.userId;
+  try {
+    const [userRows] = await pool.query(
+      `SELECT id, full_name, email, phone, account_type, country_code, default_currency,
+              active_persona, kyc_tier, id_type, id_number, id_status, id_verified_at,
+              is_biometric_verified, biometric_verified_at, biometric_consent_at,
+              terms_accepted_at, privacy_accepted_at, terms_version, terms_accepted_ip, created_at
+       FROM users WHERE id = ?`,
+      [userId]
+    );
+    if (userRows.length === 0) {
+      return sendError(res, 'User not found', 'USER_NOT_FOUND', 404);
+    }
+
+    const [businesses] = await pool.query(
+      `SELECT b.id, b.name, b.entity_type, b.rc_number, b.country_code, b.address,
+              b.verification_status, b.id_type, b.id_status, b.created_at, bm.role
+       FROM businesses b
+       INNER JOIN business_members bm ON bm.business_id = b.id
+       WHERE bm.user_id = ?`,
+      [userId]
+    );
+
+    const bizIds = businesses.map(b => b.id);
+    let deals = [];
+    if (bizIds.length > 0) {
+      const placeholders = bizIds.map(() => '?').join(',');
+      const [dealRows] = await pool.query(
+        `SELECT id, reference_no, title, amount, currency, status, creator_role, current_version, created_at, updated_at
+         FROM deals
+         WHERE creator_business_id IN (${placeholders}) OR counterparty_business_id IN (${placeholders})
+         ORDER BY created_at DESC`,
+        [...bizIds, ...bizIds]
+      );
+      deals = dealRows;
+    }
+
+    return sendSuccess(res, {
+      export_format: 'NDPA_2023_DATA_PORTABILITY_EXPORT',
+      exported_at: new Date().toISOString(),
+      controller: 'Watchdog by Univasos',
+      privacy_contact: 'privacy@univaswatchdog.com',
+      profile: userRows[0],
+      businesses,
+      deals_count: deals.length,
+      deals
+    });
+  } catch (err) {
+    console.error('[ExportUserData Error]:', err);
+    return sendError(res, 'Failed exporting account data', 'INTERNAL_ERROR', 500);
   }
 }

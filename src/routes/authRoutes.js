@@ -16,6 +16,7 @@ import {
   forgotPasswordReset,
   changePassword,
   deleteAccount,
+  exportUserData,
   logout
 } from '../controllers/authController.js';
 import { authenticate } from '../middleware/auth.js';
@@ -45,6 +46,7 @@ router.put('/me', authenticate, updateUserProfile);
 router.post('/avatar', authenticate, avatarUpload.single('avatar'), uploadUserAvatar);
 router.delete('/avatar', authenticate, removeUserAvatar);
 router.post('/change-password', authenticate, changePassword);
+router.get('/data-export', authenticate, exportUserData);
 router.post('/delete-account', authenticate, deleteAccount);
 router.post('/switch-persona', authenticate, switchPersona);
 router.post('/switch-business', authenticate, switchBusiness);

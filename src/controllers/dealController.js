@@ -23,6 +23,9 @@ export async function createDeal(req, res, next) {
       creator_role
     } = req.body;
 
+    const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || null;
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 250) || null;
+
     const result = await DealService.createDeal({
       creatorBusinessId: req.businessId,
       userId: req.userId,
@@ -36,7 +39,9 @@ export async function createDeal(req, res, next) {
       counterpartyPhone: counterparty_phone,
       invitedPhone: invited_phone,
       expectedDeliveryDate: expected_delivery_date,
-      creatorRole: creator_role
+      creatorRole: creator_role,
+      ipAddress,
+      userAgent
     });
 
     return sendSuccess(res, result, 201);
@@ -103,11 +108,16 @@ export async function updateTerms(req, res, next) {
     const { dealId } = req.params;
     const { terms_text } = req.body;
 
+    const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || null;
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 250) || null;
+
     const result = await DealService.updateTerms({
       dealId,
       businessId: req.businessId,
       userId: req.userId,
-      termsText: terms_text
+      termsText: terms_text,
+      ipAddress,
+      userAgent
     });
 
     return sendSuccess(res, result);
@@ -124,6 +134,7 @@ export async function acceptDeal(req, res, next) {
   try {
     const { dealId } = req.params;
     const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 250) || null;
 
     if (req.body?.simulate_partner) {
       if (process.env.NODE_ENV === 'production') {
@@ -141,7 +152,8 @@ export async function acceptDeal(req, res, next) {
       dealId,
       businessId: req.businessId,
       userId: req.userId,
-      ipAddress
+      ipAddress,
+      userAgent
     });
 
     return sendSuccess(res, result);
@@ -359,7 +371,7 @@ export async function claimDeal(req, res, next) {
 
 /**
  * POST /api/v1/deals/:dealId/share/sms
- * Dispatches deal invitation SMS via Termii
+ * Dispatches deal invitation SMS via Robase
  */
 export async function shareDealViaSms(req, res, next) {
   try {
@@ -391,7 +403,7 @@ export async function shareDealViaSms(req, res, next) {
       phone: SmsService.normalizePhoneNumber(phone),
       link,
       reference_no: deal.reference_no,
-      message: 'Invitation SMS dispatched via Termii.'
+      message: sent ? 'Invitation SMS dispatched via Robase.' : 'SMS queued; gateway returned an error — check Robase dashboard.'
     });
   } catch (error) {
     next(error);

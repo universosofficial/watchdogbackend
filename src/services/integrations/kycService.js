@@ -408,7 +408,17 @@ class KycService {
 
     const requireManualReview = process.env.KYC_REQUIRE_MANUAL_REVIEW === 'true';
     const nextStatus = requireManualReview ? 'pending_review' : 'verified';
-    const logNote = notes || (documentHash ? `Document SHA-256: ${documentHash.slice(0, 16)}... (${nextStatus})` : `Government ID uploaded (${nextStatus})`);
+
+    // NDPA 2023 DATA MINIMIZATION: Never persist plaintext Government ID / NIN numbers in SQL.
+    // Persist ONLY masked display format (e.g. 123*****901) + cryptographic SHA-256 fingerprint.
+    const maskedIdNumber = cleanNum.length > 6
+      ? `${cleanNum.slice(0, 3)}${'*'.repeat(Math.max(3, cleanNum.length - 6))}${cleanNum.slice(-3)}`
+      : `${cleanNum.slice(0, 2)}***${cleanNum.slice(-2)}`;
+    const idNumberHash = crypto.createHash('sha256').update(`${cleanType}:${cleanNum}`).digest('hex');
+
+    const logNote = notes || (documentHash
+      ? `Document SHA-256: ${documentHash.slice(0, 16)}... | ID Hash: ${idNumberHash.slice(0, 12)}... (${nextStatus})`
+      : `Government ID uploaded (${nextStatus})`);
 
     // Check if user already completed biometric liveness so tier upgrades seamlessly to tier_3
     const [existingUserRows] = await pool.query(
@@ -418,18 +428,20 @@ class KycService {
     const hasBio = Boolean(existingUserRows[0]?.is_biometric_verified);
     const nextTier = requireManualReview ? 'tier_1' : (hasBio ? 'tier_3' : 'tier_2');
 
-    // 1. Update users table (marks is_id_verified = TRUE so verification reflects everywhere)
+    // 1. Update users table (stores masked ID + SHA-256 hash + NDPA consent timestamp — NEVER raw plaintext ID)
     await pool.query(
       `UPDATE users 
        SET id_type = ?, id_number = ?, id_document_url = ?, id_status = ?,
+           nin_hash = CASE WHEN ? = 'nin' THEN ? ELSE nin_hash END,
+           biometric_consent_at = COALESCE(biometric_consent_at, NOW()),
            is_id_verified = ${requireManualReview ? 'is_id_verified' : 'TRUE'},
            id_verified_at = ${requireManualReview ? 'NULL' : 'NOW()'},
            kyc_tier = ?
        WHERE id = ?`,
-      [cleanType, cleanNum, documentUrl, nextStatus, nextTier, userId]
+      [cleanType, maskedIdNumber, documentUrl, nextStatus, cleanType, idNumberHash, nextTier, userId]
     );
 
-    // 2. Propagate verification permanently across ALL businesses linked to this user
+    // 2. Propagate verification permanently across ALL businesses linked to this user (masked ID only)
     await pool.query(
       `UPDATE businesses 
        SET id_type = ?, id_number = ?, id_document_url = ?, id_status = ?,
@@ -439,21 +451,20 @@ class KycService {
            trust_score = ${requireManualReview ? 'trust_score' : 'GREATEST(COALESCE(trust_score, 50), 85)'},
            business_tier = ?
        WHERE id = ? OR id IN (SELECT business_id FROM business_members WHERE user_id = ?)`,
-      [cleanType, cleanNum, documentUrl, nextStatus, nextTier, businessId || '', userId]
+      [cleanType, maskedIdNumber, documentUrl, nextStatus, nextTier, businessId || '', userId]
     );
 
-    // 3. Log to id_verification_logs
+    // 3. Log to id_verification_logs (masked ID only)
     await pool.query(
       `INSERT INTO id_verification_logs (id, user_id, business_id, id_type, id_number, id_document_url, status, notes, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-      [id, userId, businessId || null, cleanType, cleanNum, documentUrl, nextStatus, logNote]
+      [id, userId, businessId || null, cleanType, maskedIdNumber, documentUrl, nextStatus, logNote]
     );
 
     return {
       success: true,
       id_type: cleanType,
-      id_number: cleanNum,
-      id_document_url: documentUrl,
+      id_number: maskedIdNumber,
       document_hash: documentHash || null,
       id_status: nextStatus,
       verified_at: requireManualReview ? null : new Date().toISOString()
@@ -562,7 +573,7 @@ class KycService {
         biometric_verified_at: user.biometric_verified_at,
         id_type: user.id_type,
         id_number: user.id_number,
-        id_document_url: user.id_document_url || null,
+        has_id_document: Boolean(user.id_document_url),
         id_status: user.id_status || 'unverified',
         id_verified_at: user.id_verified_at,
         kyc_tier: computedTier

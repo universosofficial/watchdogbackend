@@ -52,7 +52,9 @@ export class DealService {
     counterpartyPhone = null,
     invitedPhone = null,
     expectedDeliveryDate = null,
-    creatorRole = null
+    creatorRole = null,
+    ipAddress = null,
+    userAgent = null
   }) {
     if (!title || !title.trim()) {
       throw new AppError('Deal title is required', 400, 'MISSING_TITLE');
@@ -175,12 +177,13 @@ export class DealService {
         [versionId, dealId, effectiveTerms, creatorBusinessId]
       );
 
-      // 2b. Record Creator's initial signature on Version 1 so deal transitions to 'active' immediately upon counterparty acceptance
+      // 2b. Record Creator's cryptographic acceptance on Version 1 (Section 84 Evidence Act proof)
+      const termsHashV1 = crypto.createHash('sha256').update(effectiveTerms).digest('hex');
       await conn.query(
         `INSERT INTO agreement_acceptances (
-          id, version_id, business_id, user_id, accepted_at, ip_address
-        ) VALUES (?, ?, ?, ?, NOW(), NULL)`,
-        [crypto.randomUUID(), versionId, creatorBusinessId, userId]
+          id, version_id, business_id, user_id, accepted_at, ip_address, terms_hash, user_agent
+        ) VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
+        [crypto.randomUUID(), versionId, creatorBusinessId, userId, ipAddress, termsHashV1, userAgent]
       );
 
       // 3. Auto-provision Delivery Obligation if expectedDeliveryDate specified
@@ -686,7 +689,14 @@ export class DealService {
         ),
         is_counterparty_verified: Boolean(deal.counterparty_id_status === 'verified' || deal.counterparty_is_bank_verified || deal.counterparty_is_biometric_verified)
       },
-      current_version: currentVersion,
+      current_version: currentVersion
+        ? {
+            ...currentVersion,
+            terms_hash: currentVersion.terms_text
+              ? crypto.createHash('sha256').update(currentVersion.terms_text).digest('hex')
+              : null
+          }
+        : null,
       all_versions: allVersions,
       acceptances_status: {
         version_id: currentVersion ? currentVersion.id : null,
@@ -820,7 +830,14 @@ export class DealService {
         id: deal.counterparty_business_id,
         name: deal.counterparty_business_name
       } : null,
-      current_version: currentVersion,
+      current_version: currentVersion
+        ? {
+            ...currentVersion,
+            terms_hash: currentVersion.terms_text
+              ? crypto.createHash('sha256').update(currentVersion.terms_text).digest('hex')
+              : null
+          }
+        : null,
       evidence
     };
   }
@@ -934,7 +951,7 @@ export class DealService {
    * invalidates previous acceptances (new version starts with 0),
    * resets deal status to 'awaiting_acceptance'.
    */
-  static async updateTerms({ dealId, businessId, userId, termsText }) {
+  static async updateTerms({ dealId, businessId, userId, termsText, ipAddress = null, userAgent = null }) {
     if (!termsText || !termsText.trim()) {
       throw new AppError('Updated terms text cannot be empty', 400, 'INVALID_TERMS');
     }
@@ -987,11 +1004,12 @@ export class DealService {
         canAutoAcceptRevision = bioOk && idOk;
       }
       if (canAutoAcceptRevision) {
+        const revisedTermsHash = crypto.createHash('sha256').update(termsText.trim()).digest('hex');
         await conn.query(
           `INSERT INTO agreement_acceptances (
-            id, version_id, business_id, user_id, accepted_at, ip_address
-          ) VALUES (?, ?, ?, ?, NOW(), NULL)`,
-          [crypto.randomUUID(), nextVersionId, businessId, userId]
+            id, version_id, business_id, user_id, accepted_at, ip_address, terms_hash, user_agent
+          ) VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
+          [crypto.randomUUID(), nextVersionId, businessId, userId, ipAddress, revisedTermsHash, userAgent]
         );
       }
 
@@ -1067,7 +1085,7 @@ export class DealService {
    * Record acceptance of the current version by the authenticated business.
    * If BOTH parties accept this version, automatically transitions deal to 'active'.
    */
-  static async acceptDeal({ dealId, businessId, userId, ipAddress = null }) {
+  static async acceptDeal({ dealId, businessId, userId, ipAddress = null, userAgent = null }) {
     const [deals] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
     if (deals.length === 0) {
       throw new AppError('Deal not found', 404, 'DEAL_NOT_FOUND');
@@ -1135,9 +1153,9 @@ export class DealService {
       }
     }
 
-    // Fetch current agreement version
+    // Fetch current agreement version (including terms_text for Section 84 SHA-256 contract hash)
     const [versions] = await pool.query(
-      'SELECT id, version_number FROM agreement_versions WHERE deal_id = ? AND version_number = ?',
+      'SELECT id, version_number, terms_text FROM agreement_versions WHERE deal_id = ? AND version_number = ?',
       [dealId, deal.current_version]
     );
 
@@ -1146,6 +1164,7 @@ export class DealService {
     }
 
     const currentVersion = versions[0];
+    const signedTermsHash = crypto.createHash('sha256').update(String(currentVersion.terms_text || '')).digest('hex');
     const conn = await getConnection();
 
     try {
@@ -1170,12 +1189,12 @@ export class DealService {
         acceptanceId = crypto.randomUUID();
         await conn.query(
           `INSERT INTO agreement_acceptances (
-            id, version_id, business_id, user_id, accepted_at, ip_address
-          ) VALUES (?, ?, ?, ?, NOW(), ?)`,
-          [acceptanceId, currentVersion.id, businessId, userId, ipAddress]
+            id, version_id, business_id, user_id, accepted_at, ip_address, terms_hash, user_agent
+          ) VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
+          [acceptanceId, currentVersion.id, businessId, userId, ipAddress, signedTermsHash, userAgent]
         );
 
-        // Fire deal.accepted event
+        // Fire immutable deal.accepted event with SHA-256 terms hash & device fingerprint (Section 84 Evidence Act)
         await ActivityService.logEvent(
           dealId,
           userId,
@@ -1184,7 +1203,11 @@ export class DealService {
           {
             version_id: currentVersion.id,
             version_number: currentVersion.version_number,
-            ip_address: ipAddress
+            terms_sha256: signedTermsHash,
+            deal_role: isCallerSeller ? 'seller' : 'buyer',
+            ip_address: ipAddress,
+            user_agent: userAgent,
+            non_custodial_acknowledged: true
           },
           conn
         );
@@ -1404,7 +1427,7 @@ export class DealService {
           `INSERT INTO obligations (id, deal_id, title, description, responsible_business_id, type, due_date, status, created_at, updated_at)
            VALUES 
            (?, ?, 'Initial Consignment Dispatch', 'Provide signed waybill & proof of logistics dispatch', ?, 'delivery', DATE_ADD(NOW(), INTERVAL 3 DAY), 'not_started', NOW(), NOW()),
-           (?, ?, 'Milestone Escrow Payment', 'Release 50% milestone tranche upon waybill verification', ?, 'payment', DATE_ADD(NOW(), INTERVAL 5 DAY), 'not_started', NOW(), NOW())`,
+           (?, ?, 'Direct Transfer Confirmation', 'Upload direct bank transfer receipt for seller confirmation', ?, 'payment', DATE_ADD(NOW(), INTERVAL 5 DAY), 'not_started', NOW(), NOW())`,
           [ob1Id, dealId, deal.creator_business_id, ob2Id, dealId, counterpartyBizId]
         );
       }

@@ -3,14 +3,14 @@ import bcrypt from 'bcryptjs';
 import pool from '../../config/db.js';
 import { AppError } from '../../utils/response.js';
 
-const TERMII_BASE_URL = process.env.TERMII_BASE_URL || "https://api.ng.termii.com";
-const TERMII_API_KEY = process.env.TERMII_API_KEY || process.env.TERMII_KEY;
-const TERMII_SENDER_ID = process.env.TERMII_SENDER_ID || "Watchdog";
+const ROBASE_BASE_URL = (process.env.ROBASE_BASE_URL || 'https://api.robase.dev').replace(/\/+$/, '');
+const ROBASE_API_KEY = process.env.ROBASE_API_KEY || process.env.ROBASE_SMS_API_KEY;
+const ROBASE_SENDER_ID = process.env.ROBASE_SMS_SENDER_ID || 'WATCHDOG';
 
-console.log("[Termii SMS] Configured:", {
-  baseUrl: TERMII_BASE_URL,
-  senderId: TERMII_SENDER_ID,
-  hasKey: !!TERMII_API_KEY
+console.log('[Robase SMS] Configured:', {
+  baseUrl: ROBASE_BASE_URL,
+  senderId: ROBASE_SENDER_ID,
+  hasKey: !!ROBASE_API_KEY
 });
 
 class SmsService {
@@ -32,27 +32,107 @@ class SmsService {
     }
 
     // Numbers without plus but starting with country code (e.g. 23480..., 1212..., 447...)
-    if (cleaned.startsWith('234') || cleaned.startsWith('233') || cleaned.startsWith('254') || cleaned.startsWith('27') || cleaned.startsWith('1')) {
+    if (
+      cleaned.startsWith('234') ||
+      cleaned.startsWith('233') ||
+      cleaned.startsWith('254') ||
+      cleaned.startsWith('27') ||
+      cleaned.startsWith('1')
+    ) {
       return '+' + cleaned;
     }
 
     // Default fallback
     if (!cleaned.startsWith('+')) {
-      cleaned = '+' + (defaultCountryCode.replace('+', '') || '234') + (cleaned.startsWith('0') ? cleaned.substring(1) : cleaned);
+      cleaned =
+        '+' +
+        (defaultCountryCode.replace('+', '') || '234') +
+        (cleaned.startsWith('0') ? cleaned.substring(1) : cleaned);
     }
     return cleaned;
   }
 
   /**
-   * Format phone number for Termii payload (digits only, e.g. 2348012345678)
+   * Resolves live Robase configuration from runtime environment variables
    */
-  static formatForTermii(phone) {
-    const normalized = this.normalizePhoneNumber(phone);
-    return normalized.replace(/^\+/, '');
+  static getRobaseConfig() {
+    const apiKey = process.env.ROBASE_API_KEY || process.env.ROBASE_SMS_API_KEY || ROBASE_API_KEY;
+    const baseUrl = (process.env.ROBASE_BASE_URL || ROBASE_BASE_URL || 'https://api.robase.dev').replace(/\/+$/, '');
+    const senderId = process.env.ROBASE_SMS_SENDER_ID || ROBASE_SENDER_ID || 'WATCHDOG';
+    const isMock =
+      process.env.MOCK_SMS === 'true' ||
+      !apiKey ||
+      apiKey.startsWith('mock_') ||
+      apiKey.includes('test_placeholder');
+
+    return { apiKey, baseUrl, senderId, isMock };
   }
 
   /**
-   * Dispatches a 6-digit OTP code to the recipient's phone number via Termii
+   * Internal helper to dispatch a message via Robase REST API (POST /v1/sms/send)
+   */
+  static async dispatchRobaseSms(normalizedPhone, message, { label = 'SMS', throwInProd = false } = {}) {
+    const { apiKey, baseUrl, senderId, isMock } = this.getRobaseConfig();
+
+    if (isMock || !apiKey) {
+      console.log(`📱 [ROBASE SMS DISPATCH (MOCK)] (${label}) To: ${normalizedPhone} | Sender: ${senderId} | Msg: "${message}"`);
+      return { ok: true, mocked: true };
+    }
+
+    const payload = {
+      phone_number: normalizedPhone,
+      message
+    };
+    if (senderId) {
+      payload.sender_id = senderId;
+    }
+
+    try {
+      console.log(`[Robase SMS] Dispatching ${label} to ${normalizedPhone} via ${baseUrl}/v1/sms/send...`);
+      const response = await fetch(`${baseUrl}/v1/sms/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(payload)
+      });
+
+      const respText = await response.text();
+      let respJson = null;
+      try {
+        respJson = JSON.parse(respText);
+      } catch {
+        // Non-JSON response
+      }
+
+      if (!response.ok) {
+        const errMsg =
+          respJson?.error?.message ||
+          respJson?.message ||
+          (typeof respJson?.error === 'string' ? respJson.error : null) ||
+          response.statusText;
+        console.error(`[Robase SMS Error]: HTTP ${response.status}`, respJson || respText);
+        if (throwInProd && process.env.NODE_ENV === 'production') {
+          throw new AppError(`SMS Gateway dispatch failed: ${errMsg}`, 502, 'SMS_DISPATCH_FAILED');
+        }
+        return { ok: false, status: response.status, error: errMsg, response: respJson || respText };
+      }
+
+      console.log(`[Robase SMS Delivered]: HTTP ${response.status} to ${normalizedPhone}`, respJson || respText);
+      return { ok: true, status: response.status, response: respJson || respText };
+    } catch (err) {
+      console.error('[Robase SMS Dispatch Exception]:', err.message);
+      if (err instanceof AppError) throw err;
+      if (throwInProd && process.env.NODE_ENV === 'production') {
+        throw new AppError(`SMS Gateway network error: ${err.message}`, 502, 'SMS_DISPATCH_FAILED');
+      }
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Dispatches a 6-digit OTP code to the recipient's phone number via Robase.dev
    * Supports 'registration', 'password_reset', and 'login'
    */
   static async sendOtp(phone, purpose) {
@@ -91,69 +171,26 @@ class SmsService {
       message = `Your Digital Watchdog security code is ${rawOtp}. Valid for 10 minutes. Do NOT share this code with anyone.`;
     }
 
-    const activeApiKey = process.env.TERMII_API_KEY || process.env.TERMII_KEY || TERMII_API_KEY;
-    const activeBaseUrl = process.env.TERMII_BASE_URL || TERMII_BASE_URL || "https://api.ng.termii.com";
-    const senderId = process.env.TERMII_SENDER_ID || TERMII_SENDER_ID || "Watchdog";
-    const termiiPhone = this.formatForTermii(normalizedPhone);
-
-    const isMock = process.env.MOCK_SMS === 'true' || 
-                   !activeApiKey || 
-                   activeApiKey.startsWith('mock_') || 
-                   activeApiKey.includes('test_placeholder');
-
-    if (!isMock && activeApiKey) {
-      try {
-        console.log(`[Termii SMS] Dispatching ${purpose} OTP to ${termiiPhone} via ${activeBaseUrl}...`);
-        const response = await fetch(`${activeBaseUrl}/api/sms/send`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            to: termiiPhone,
-            from: senderId,
-            sms: message,
-            type: 'plain',
-            channel: 'generic',
-            api_key: activeApiKey
-          })
-        });
-
-        const respText = await response.text();
-        let respJson = null;
-        try {
-          respJson = JSON.parse(respText);
-        } catch {
-          // Non-JSON response
-        }
-
-        if (!response.ok) {
-          const errMsg = respJson?.message || respJson?.error || response.statusText;
-          console.error(`[Termii SMS Error]: HTTP ${response.status}`, respJson || respText);
-          if (process.env.NODE_ENV === 'production') {
-            throw new AppError(`SMS Gateway dispatch failed: ${errMsg}`, 502, 'SMS_DISPATCH_FAILED');
-          }
-        } else {
-          console.log(`[Termii SMS Delivered]: HTTP ${response.status} to ${termiiPhone}`, respJson || respText);
-        }
-      } catch (err) {
-        console.error('[Termii SMS Dispatch Exception]:', err.message);
-        if (err instanceof AppError) throw err;
-      }
-    } else {
+    const { isMock, baseUrl, senderId, apiKey } = this.getRobaseConfig();
+    if (isMock || !apiKey) {
       console.log('================================================================');
-      console.log(`📱 [TERMII SMS DISPATCH (MOCK / LOCAL DEV)]`);
-      console.log(`   Provider: Termii (Base URL: ${activeBaseUrl})`);
+      console.log(`📱 [ROBASE SMS DISPATCH (MOCK / LOCAL DEV)]`);
+      console.log(`   Provider: Robase (Base URL: ${baseUrl})`);
       console.log(`   Sender:   ${senderId}`);
-      console.log(`   To:       ${normalizedPhone} (Termii: ${termiiPhone})`);
+      console.log(`   To:       ${normalizedPhone}`);
       console.log(`   OTP Code: ${rawOtp}`);
       console.log(`   Purpose:  ${purpose}`);
       console.log(`   Expires:  10 minutes (${expiresAt.toISOString()})`);
       console.log(`   Message:  "${message}"`);
-      if (!activeApiKey || activeApiKey.startsWith('mock_')) {
-        console.log(`   Notice:   Set live TERMII_API_KEY in backend/.env to send real network SMS via Termii`);
+      if (!apiKey || apiKey.startsWith('mock_')) {
+        console.log(`   Notice:   Set live ROBASE_API_KEY in backend/.env to send real network SMS via Robase`);
       }
       console.log('================================================================');
+    } else {
+      await this.dispatchRobaseSms(normalizedPhone, message, {
+        label: `${purpose} OTP`,
+        throwInProd: true
+      });
     }
 
     return {
@@ -228,52 +265,21 @@ class SmsService {
   }
 
   /**
-   * Send arbitrary transactional SMS notification via Termii
+   * Send arbitrary transactional SMS notification via Robase.dev
    */
   static async sendSms(phone, message) {
     const normalizedPhone = this.normalizePhoneNumber(phone);
     if (!normalizedPhone) return false;
 
-    const activeApiKey = process.env.TERMII_API_KEY || process.env.TERMII_KEY || TERMII_API_KEY;
-    const activeBaseUrl = process.env.TERMII_BASE_URL || TERMII_BASE_URL || "https://api.ng.termii.com";
-    const senderId = process.env.TERMII_SENDER_ID || TERMII_SENDER_ID || "Watchdog";
-    const termiiPhone = this.formatForTermii(normalizedPhone);
-
-    const isMock = process.env.MOCK_SMS === 'true' || 
-                   !activeApiKey || 
-                   activeApiKey.startsWith('mock_') || 
-                   activeApiKey.includes('test_placeholder');
-
-    if (!isMock && activeApiKey) {
-      try {
-        console.log(`[Termii SMS] Dispatching SMS to ${termiiPhone}...`);
-        const response = await fetch(`${activeBaseUrl}/api/sms/send`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            to: termiiPhone,
-            from: senderId,
-            sms: message,
-            type: 'plain',
-            channel: 'generic',
-            api_key: activeApiKey
-          })
-        });
-        return response.ok;
-      } catch (err) {
-        console.error('[Termii SendSms Exception]:', err.message);
-        return false;
-      }
-    } else {
-      console.log(`📱 [TERMII SMS DISPATCH (MOCK)] To: ${normalizedPhone} (${termiiPhone}) | Msg: "${message}"`);
-      return true;
-    }
+    const result = await this.dispatchRobaseSms(normalizedPhone, message, {
+      label: 'transactional SMS',
+      throwInProd: false
+    });
+    return !!result.ok;
   }
 
   /**
-   * Dispatch Deal Invitation SMS to Counterparty via Termii
+   * Dispatch Deal Invitation SMS to Counterparty via Robase.dev
    */
   static async sendDealInviteSms({ phone, dealTitle, dealRef, creatorName, link }) {
     const cleanName = creatorName || 'A trading partner';

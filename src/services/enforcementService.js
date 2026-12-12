@@ -72,18 +72,18 @@ export class EnforcementService {
     }
 
     // 4. Log activity audit event
-    await ActivityService.logActivity({
+    await ActivityService.logEvent(
       dealId,
-      actorUserId: userId,
-      actorBusinessId: businessId,
-      eventType: 'COVENANT_BREACH_CURE_PERIOD_STARTED',
-      details: {
+      userId,
+      businessId,
+      'deal.cure_period_started',
+      {
         reason: reason.trim(),
         cure_deadline: cureDeadline.toISOString(),
-        defaulting_business_id: defaultingBusinessId,
+        counterparty_business_id: defaultingBusinessId,
         days_allocated: 7
       }
-    });
+    );
 
     return {
       deal_id: dealId,
@@ -92,7 +92,7 @@ export class EnforcementService {
       breach_reported_at: reportedAt,
       breach_reason: reason.trim(),
       defaulting_business_id: defaultingBusinessId,
-      message: '7-Day Statutory Cure Notice triggered. Formal warning delivered to vendor.'
+      message: '7-day resolution notice logged on the deal timeline and sent to the counterparty.'
     };
   }
 
@@ -140,26 +140,28 @@ export class EnforcementService {
       conn.release();
     }
 
-    await ActivityService.logActivity({
+    await ActivityService.logEvent(
       dealId,
-      actorUserId: userId,
-      actorBusinessId: businessId,
-      eventType: 'CURE_PERIOD_AMICABLY_RESOLVED',
-      details: {
+      userId,
+      businessId,
+      'deal.cure_period_resolved',
+      {
         notes: resolutionNotes,
         resolved_at: new Date().toISOString()
       }
-    });
+    );
 
     return {
       deal_id: dealId,
       cure_status: 'cured',
-      message: 'Breach successfully rectified. Watchdog enforcement standing restored.'
+      message: 'Resolution notice closed and deal standing restored.'
     };
   }
 
   /**
-   * Escalate an expired or unrectified cure window into Public Blacklisting & FCCPC Dossier Dispatch
+   * Generate a neutral, factual SHA-256 Sealed Evidence Packet for independent legal or regulatory use.
+   * LEGAL SAFEGUARD: Watchdog does NOT adjudicate guilt, fabricate statutory docket filings, accuse users of criminal offenses,
+   * or publish unverified defamatory blacklist entries without a final court order.
    */
   static async escalateToBlacklistAndDossier({ dealId, businessId, userId }) {
     const [deals] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
@@ -168,159 +170,104 @@ export class EnforcementService {
     }
     const deal = deals[0];
 
-    const defaultingBusinessId = (businessId === deal.creator_business_id) 
-      ? deal.counterparty_business_id 
+    const counterpartyBusinessId = (businessId === deal.creator_business_id)
+      ? deal.counterparty_business_id
       : deal.creator_business_id;
 
-    if (!defaultingBusinessId) {
-      throw new AppError('Cannot escalate: counterparty business reference missing', 400, 'NO_DEFAULTING_BIZ');
+    if (!counterpartyBusinessId) {
+      throw new AppError('Cannot compile evidence packet: counterparty business reference missing', 400, 'NO_COUNTERPARTY');
     }
 
-    // Fetch defaulting business details
-    const [defBizRows] = await pool.query('SELECT * FROM businesses WHERE id = ?', [defaultingBusinessId]);
-    const defaultingBiz = defBizRows[0] || {};
+    const [counterpartyRows] = await pool.query('SELECT id, name, rc_number, entity_type FROM businesses WHERE id = ?', [counterpartyBusinessId]);
+    const counterpartyBiz = counterpartyRows[0] || {};
 
-    // Fetch complainant business details
-    const [compBizRows] = await pool.query('SELECT * FROM businesses WHERE id = ?', [businessId]);
-    const complainantBiz = compBizRows[0] || {};
+    const [requestorRows] = await pool.query('SELECT id, name, rc_number FROM businesses WHERE id = ?', [businessId]);
+    const requestorBiz = requestorRows[0] || {};
 
-    // Fetch agreement version text
     const [versionRows] = await pool.query(
       'SELECT terms_text, version_number, created_at FROM agreement_versions WHERE deal_id = ? ORDER BY version_number DESC LIMIT 1',
       [dealId]
     );
     const agreementVersion = versionRows[0] || {};
 
-    // Generate unique FCCPC Docket & Dossier Reference
-    const fccpcRef = `FCCPC-DW-2026-${Math.floor(100000 + Math.random() * 900000)}`;
-    const blacklistId = crypto.randomUUID();
+    const [auditRows] = await pool.query(
+      'SELECT event_type, created_at, log_hash FROM activity_logs WHERE deal_id = ? ORDER BY created_at ASC',
+      [dealId]
+    );
 
-    // Construct the structured Statutory Dossier Payload
+    // Strictly internal Watchdog evidence packet reference (NEVER a fabricated government/FCCPC docket number)
+    const packetRef = `WD-EVIDENCE-${new Date().getFullYear()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
     const dossierPayload = {
-      dossier_reference: fccpcRef,
-      statutory_bodies: [
-        'Federal Competition and Consumer Protection Commission (FCCPC)',
-        'Special Fraud Unit (SFU) - Nigeria Police Force',
-        'State Real Estate Regulatory Authority (LASRERA)'
-      ],
-      legal_statutes_invoked: [
-        'FCCP Act 2018 - Section 127 (Deceptive Trade Practices & Breach of Contract)',
-        'FCCP Act 2018 - Section 130 (Consumer Right to Safe & Complete Delivery of Service)',
-        'Criminal Code Act - Section 419 (Obtaining Property by False Pretences)',
-        'Digital Watchdog Bilateral Agreement Covenant Arbitration Clause'
-      ],
-      complainant: {
-        business_name: complainantBiz.name || 'Private Complainant',
-        rc_number: complainantBiz.rc_number || 'N/A',
-        reported_by_user_id: userId
+      packet_reference: packetRef,
+      document_type: 'WATCHDOG_NEUTRAL_EVIDENCE_PACKET',
+      legal_disclaimer:
+        'Digital Watchdog (Univasos) is an independent, non-custodial electronic recordkeeping platform. ' +
+        'Watchdog has not adjudicated liability, verified criminal allegations, or filed this record with any court or government agency. ' +
+        'This packet reproduces factual, timestamped user submissions and SHA-256 audit hashes as recorded on the platform for independent review by the parties, legal counsel, mediator, arbitrator, or competent court.',
+      requesting_party: {
+        business_id: businessId,
+        business_name: requestorBiz.name || 'Requesting Participant',
+        rc_number: requestorBiz.rc_number || null,
+        requested_by_user_id: userId
       },
-      respondent_defaulting_entity: {
-        business_id: defaultingBusinessId,
-        business_name: defaultingBiz.name || 'Defaulting Respondent Entity',
-        rc_number: defaultingBiz.rc_number || 'UNREGISTERED_ENTITY',
-        entity_type: defaultingBiz.entity_type || 'corporate',
-        address: defaultingBiz.address || 'Address on file'
+      other_party: {
+        business_id: counterpartyBusinessId,
+        business_name: counterpartyBiz.name || 'Counterparty Participant',
+        rc_number: counterpartyBiz.rc_number || null,
+        entity_type: counterpartyBiz.entity_type || 'individual'
       },
-      deal_particulars: {
+      deal_record: {
         deal_id: dealId,
         reference_no: deal.reference_no,
         title: deal.title,
         amount: Number(deal.amount),
         currency: deal.currency || 'NGN',
+        status: deal.status,
         agreement_version: agreementVersion.version_number || 1,
-        breach_summary: deal.breach_reason || 'Unfulfilled covenant following 7-day cure period',
-        cure_initiated_at: deal.breach_reported_at,
-        cure_expired_at: deal.cure_deadline || new Date()
+        terms_sha256: agreementVersion.terms_text
+          ? crypto.createHash('sha256').update(agreementVersion.terms_text).digest('hex')
+          : null,
+        reported_issue_summary: deal.breach_reason || null,
+        reported_at: deal.breach_reported_at || null
+      },
+      audit_chain_summary: {
+        total_events: auditRows.length,
+        latest_log_hash: auditRows.length > 0 ? auditRows[auditRows.length - 1].log_hash : null
       },
       evidence_trail_hash: null,
       generated_at: new Date().toISOString()
     };
 
-    // Calculate SHA-256 integrity hash
-    const hashString = JSON.stringify(dossierPayload);
-    const dossierHash = crypto.createHash('sha256').update(hashString).digest('hex');
+    const dossierHash = crypto.createHash('sha256').update(JSON.stringify(dossierPayload)).digest('hex');
     dossierPayload.evidence_trail_hash = dossierHash;
 
-    const conn = await getConnection();
-    try {
-      await conn.beginTransaction();
+    await pool.query(
+      `UPDATE deals
+       SET regulatory_dossier_hash = ?,
+           regulatory_dossier_json = ?,
+           updated_at = NOW()
+       WHERE id = ?`,
+      [dossierHash, JSON.stringify(dossierPayload), dealId]
+    );
 
-      // 1. Insert into blacklist_records
-      await conn.query(
-        `INSERT INTO blacklist_records (
-          id, business_id, deal_id, reference_no, business_name, rc_number,
-          director_name, deal_amount, currency, covenant_breached, default_summary,
-          cure_period_expired_at, reported_to_fccpc, fccpc_dossier_ref,
-          reported_to_police_sfu, reported_to_lasrera, reported_to_credit_bureau,
-          status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), TRUE, ?, TRUE, TRUE, TRUE, 'active_default', NOW())`,
-        [
-          blacklistId,
-          defaultingBusinessId,
-          dealId,
-          deal.reference_no,
-          defaultingBiz.name || 'Defaulting Commercial Entity',
-          defaultingBiz.rc_number || null,
-          complainantBiz.name || 'Executive Signatory',
-          deal.amount,
-          deal.currency || 'NGN',
-          deal.title,
-          deal.breach_reason || 'Refusal to deliver covenant deliverables following 7-day statutory cure window.',
-          fccpcRef
-        ]
-      );
-
-      // 2. Mark defaulting business as blacklisted in businesses table
-      await conn.query(
-        `UPDATE businesses 
-         SET reputation_status = 'blacklisted',
-             covenants_defaulted_count = covenants_defaulted_count + 1,
-             blacklisted_at = NOW(),
-             blacklist_reason = ?
-         WHERE id = ?`,
-        [deal.breach_reason || 'Faltered on verified covenant deliverables.', defaultingBusinessId]
-      );
-
-      // 3. Update deal record with dossier hash
-      await conn.query(
-        `UPDATE deals 
-         SET cure_status = 'defaulted_escalated',
-             regulatory_dossier_hash = ?,
-             regulatory_dossier_json = ?
-         WHERE id = ?`,
-        [dossierHash, JSON.stringify(dossierPayload), dealId]
-      );
-
-      await conn.commit();
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
-
-    // 4. Activity log
-    await ActivityService.logActivity({
+    await ActivityService.logEvent(
       dealId,
-      actorUserId: userId,
-      actorBusinessId: businessId,
-      eventType: 'VENDOR_BLACKLISTED_AND_FCCPC_DOSSIER_DISPATCHED',
-      details: {
-        fccpc_reference: fccpcRef,
-        dossier_hash: dossierHash,
-        defaulting_business_name: defaultingBiz.name,
-        blacklist_record_id: blacklistId
+      userId,
+      businessId,
+      'evidence.packet_generated',
+      {
+        packet_reference: packetRef,
+        dossier_hash: dossierHash
       }
-    });
+    );
 
     return {
       success: true,
-      blacklist_record_id: blacklistId,
-      fccpc_dossier_ref: fccpcRef,
+      packet_reference: packetRef,
       dossier_hash: dossierHash,
-      defaulting_business_name: defaultingBiz.name,
       dossier: dossierPayload,
-      message: 'Vendor has been added to public Blacklist Registry. Official FCCPC Statutory Petition generated.'
+      message: 'Factual SHA-256 Sealed Evidence Packet generated for your independent legal or dispute review.'
     };
   }
 
