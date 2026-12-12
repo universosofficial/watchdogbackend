@@ -7,13 +7,16 @@ import { WhatsappWebhookController } from '../controllers/whatsappWebhookControl
 
 const router = express.Router();
 
+// Non-secret connection readiness check
+router.get('/status', WhatsappWebhookController.getStatus);
+
 // Meta Cloud API Handshake
 router.get('/webhook', WhatsappWebhookController.verifyWebhook);
 
 // Meta Cloud API Event Ingestion
 router.post('/webhook', WhatsappWebhookController.handleIncomingWebhook);
 
-// Local Development & Mock Testing Endpoints
+// Local Development & Mock Testing Endpoints (blocked in production)
 router.post('/mock-incoming', WhatsappWebhookController.handleMockIncoming);
 router.get('/mock-history', WhatsappWebhookController.getMockHistory);
 router.post('/mock-clear', WhatsappWebhookController.clearMockHistory);

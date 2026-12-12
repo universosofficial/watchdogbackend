@@ -103,16 +103,27 @@ export function parseIncomingWebhook(body) {
 }
 
 /**
- * Extract intent and command arguments from message text or payload
+ * Extract intent and command arguments from message text or interactive button payload
  */
 export function extractCommandIntent(message) {
   const text = (message.text || '').trim();
   const payload = (message.payload || '').trim();
 
-  // 1. Check interactive payloads first
+  // 1. Check interactive button / list payloads first
   if (payload) {
+    if (payload === 'MENU_STATUS') {
+      return { intent: 'STATUS_INQUIRY' };
+    }
+
+    if (payload === 'MENU_CREATE_DEAL') {
+      return { intent: 'CREATE_DEAL_PROMPT' };
+    }
+
+    if (payload === 'MENU_HELP') {
+      return { intent: 'HELP_MENU' };
+    }
+
     if (payload.startsWith('ACCEPT_DEAL_')) {
-      // e.g. ACCEPT_DEAL_{dealId}_{versionId}
       const parts = payload.split('_');
       return {
         intent: 'ACCEPT_DEAL',
@@ -136,7 +147,6 @@ export function extractCommandIntent(message) {
     }
 
     if (payload.startsWith('ATTACH_EVID_')) {
-      // e.g. ATTACH_EVID_{dealId}_{obligationId}
       const rest = payload.replace('ATTACH_EVID_', '');
       const parts = rest.split('_');
       return {
@@ -167,34 +177,70 @@ export function extractCommandIntent(message) {
     }
   }
 
-  // 2. Registration pattern: REGISTER: [Full Name], [Business Name], [RC Number]
-  const registerMatch = text.match(/^REGISTER:\s*([^,]+),\s*([^,]+)(?:,\s*([^,]+))?$/i);
+  // 2. Registration pattern: REGISTER: [Full Name], [Business Name], [Optional RC Number]
+  // Also supports personal sign-up: REGISTER: [Full Name]
+  const registerMatch = text.match(/^REGISTER:\s*([^,]+)(?:,\s*([^,]+))?(?:,\s*([^,]+))?$/i);
   if (registerMatch) {
+    const fullName = registerMatch[1].trim();
+    const businessName = (registerMatch[2] || `${fullName} (Trading)`).trim();
+    const rcNumber = (registerMatch[3] || '').trim() || null;
     return {
       intent: 'REGISTER_USER',
-      fullName: registerMatch[1].trim(),
-      businessName: registerMatch[2].trim(),
-      rcNumber: (registerMatch[3] || '').trim() || null
+      fullName,
+      businessName,
+      rcNumber
     };
   }
 
-  // 3. Command checks
+  // 3. Natural language & slash commands
   const lowerText = text.toLowerCase();
 
-  if (lowerText === '/deal create' || lowerText === 'create deal' || lowerText === '/create deal') {
+  if (lowerText === '/cancel' || lowerText === 'cancel' || lowerText === 'exit' || lowerText === 'back') {
+    return { intent: 'CANCEL_FLOW' };
+  }
+
+  if (
+    lowerText === '/deal create' ||
+    lowerText === 'create deal' ||
+    lowerText === '/create deal' ||
+    lowerText === 'new deal' ||
+    lowerText === 'start deal' ||
+    lowerText === 'start a deal'
+  ) {
     return { intent: 'CREATE_DEAL_PROMPT' };
   }
 
-  if (lowerText.startsWith('/deal ') && !lowerText.includes('create')) {
-    const dealRef = text.substring(6).trim();
-    return { intent: 'GET_DEAL_DETAIL', dealRef };
+  if ((lowerText.startsWith('/deal ') || lowerText.startsWith('deal ')) && !lowerText.includes('create')) {
+    const dealRef = text.replace(/^\/?deal\s+/i, '').trim();
+    if (dealRef) {
+      return { intent: 'GET_DEAL_DETAIL', dealRef };
+    }
   }
 
-  if (lowerText === 'status' || lowerText === '/status' || lowerText === 'my deals' || lowerText === '/deals') {
+  if (
+    lowerText === 'status' ||
+    lowerText === '/status' ||
+    lowerText === 'deals' ||
+    lowerText === 'my deals' ||
+    lowerText === '/deals'
+  ) {
     return { intent: 'STATUS_INQUIRY' };
   }
 
-  if (lowerText === '/help' || lowerText === 'help' || lowerText === 'menu' || lowerText === 'hi' || lowerText === 'hello') {
+  if (
+    lowerText === '/help' ||
+    lowerText === 'help' ||
+    lowerText === 'menu' ||
+    lowerText === 'hi' ||
+    lowerText === 'hello' ||
+    lowerText === 'hey' ||
+    lowerText === 'start' ||
+    lowerText === 'watchdog' ||
+    lowerText === 'hi watchdog' ||
+    lowerText.startsWith('good morning') ||
+    lowerText.startsWith('good afternoon') ||
+    lowerText.startsWith('good evening')
+  ) {
     return { intent: 'HELP_MENU' };
   }
 

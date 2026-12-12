@@ -1,13 +1,14 @@
 /**
  * WhatsApp Conversational Finite State Machine (FSM)
- * Orchestrates multi-step dialogs, deal creations, milestone tracking, and ledger confirmations.
+ * Orchestrates multi-step dialogs, non-custodial deal creation, proof uploads, and status lookups
+ * directly over Meta WhatsApp Business Cloud API.
  */
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import pool, { getConnection } from '../../../config/db.js';
 import { DealService } from '../../../services/dealService.js';
-import { ObligationService } from '../../../services/obligationService.js';
 import { PaymentService } from '../../../services/paymentService.js';
+import SmsService from '../../../services/integrations/smsService.js';
 import storageService from '../../../services/storageService.js';
 import ActivityService from '../../../services/activityService.js';
 import whatsappClient from './whatsappClient.js';
@@ -16,13 +17,12 @@ import { normalizePhoneNumber, extractCommandIntent } from './messageParser.js';
 
 export class ConversationEngine {
   /**
-   * Resolve WhatsApp sender's phone to a registered user and business
+   * Resolve WhatsApp sender's phone to an active registered user and business
    */
   static async resolveUser(rawPhone) {
     const normalized = normalizePhoneNumber(rawPhone);
     if (!normalized) return { isKnown: false, phone: '' };
 
-    // Formats: '2348011112222', '+2348011112222', or local '08011112222'
     const cleanDigits = normalized;
     const plusFormat = `+${normalized}`;
     let localFormat = '';
@@ -36,6 +36,7 @@ export class ConversationEngine {
         u.email,
         u.full_name,
         u.phone,
+        u.is_active,
         bm.business_id,
         bm.role AS business_role,
         b.name AS business_name,
@@ -44,8 +45,9 @@ export class ConversationEngine {
       FROM users u
       LEFT JOIN business_members bm ON u.id = bm.user_id
       LEFT JOIN businesses b ON bm.business_id = b.id
-      WHERE u.phone IN (?, ?, ?) 
-         OR REPLACE(REPLACE(REPLACE(u.phone, '+', ''), '-', ''), ' ', '') = ?
+      WHERE (u.phone IN (?, ?, ?) 
+         OR REPLACE(REPLACE(REPLACE(u.phone, '+', ''), '-', ''), ' ', '') = ?)
+         AND (u.is_active IS NULL OR u.is_active = 1)
       LIMIT 1`,
       [plusFormat, cleanDigits, localFormat, cleanDigits]
     );
@@ -75,7 +77,7 @@ export class ConversationEngine {
   }
 
   /**
-   * Main entry point for processing incoming parsed message
+   * Main entry point for processing incoming parsed WhatsApp message
    */
   static async processMessage(parsedMessage) {
     const fromPhone = parsedMessage.from;
@@ -90,11 +92,21 @@ export class ConversationEngine {
       if (intentData.intent === 'REGISTER_USER') {
         return this.handleRegistration(fromPhone, intentData);
       }
-      return this.sendOnboardingPrompt(fromPhone);
+      return this.sendOnboardingPrompt(fromPhone, parsedMessage.senderName);
     }
 
-    // 3. Handle Active Multi-Step Sessions
-    if (session.state === 'AWAITING_DEAL_DETAILS' && intentData.intent !== 'HELP_MENU') {
+    // 3. Allow cancelling any multi-step flow immediately
+    if (intentData.intent === 'CANCEL_FLOW') {
+      chatSession.clearSession(fromPhone);
+      return this.sendHelpMenu(fromPhone, identity);
+    }
+
+    // 4. Handle Active Multi-Step Sessions
+    if (
+      session.state === 'AWAITING_DEAL_DETAILS' &&
+      intentData.intent !== 'HELP_MENU' &&
+      intentData.intent !== 'STATUS_INQUIRY'
+    ) {
       return this.handleDealDetailsSubmission(fromPhone, identity, parsedMessage.text);
     }
 
@@ -102,7 +114,7 @@ export class ConversationEngine {
       return this.handleAttachEvidenceExecution(fromPhone, identity, session.data, intentData);
     }
 
-    // 4. Handle Standard Commands & Intents
+    // 5. Handle Standard Commands & Interactive Buttons
     switch (intentData.intent) {
       case 'CREATE_DEAL_PROMPT':
         return this.promptDealCreation(fromPhone, identity);
@@ -140,25 +152,32 @@ export class ConversationEngine {
   /**
    * Prompt unknown phone number to register or link account
    */
-  static async sendOnboardingPrompt(phone) {
-    const text = 
-`👋 *Welcome to Digital Watchdog* — B2B Escrow & Milestone Accountability.
+  static async sendOnboardingPrompt(phone, senderName = '') {
+    const greeting = senderName ? `Hi ${senderName}! ` : '';
+    const appUrl = SmsService.buildPublicUrl('/');
+    const termsUrl = SmsService.buildPublicUrl('/terms');
+    const privacyUrl = SmsService.buildPublicUrl('/privacy');
 
-Your number (+${phone}) is not yet linked to an enterprise account.
+    const text =
+`👋 ${greeting}Welcome to *Digital Watchdog* — Deal Agreements & Proof of Delivery.
 
-To register your business immediately via WhatsApp, reply with:
-*REGISTER: [Your Name], [Company Name], [RC Number]*
+Your WhatsApp number (+${phone}) is not yet linked to a Watchdog account.
+
+To create your account right here on WhatsApp, reply with:
+*REGISTER: [Your Full Name], [Business or Display Name]*
 
 *Example:*
-REGISTER: Ibrahim Adeleke, Apex Logistics Ltd, RC-982134
+REGISTER: Ibrahim Adeleke, Apex Logistics Ltd
 
-Or visit our web portal to sign in: http://localhost:4200`;
+By registering, you confirm you are 18+ and agree to our non-custodial Terms (${termsUrl}) and NDPA Privacy Policy (${privacyUrl}). Watchdog records signed deal proof only and never holds funds.
+
+Or sign in on the web app: ${appUrl}`;
 
     return whatsappClient.sendTextMessage(phone, text);
   }
 
   /**
-   * Handle Self-Registration via WhatsApp
+   * Handle Self-Registration via WhatsApp (records Terms v2.0 & phone verification)
    */
   static async handleRegistration(phone, { fullName, businessName, rcNumber }) {
     const conn = await getConnection();
@@ -169,24 +188,25 @@ Or visit our web portal to sign in: http://localhost:4200`;
       const businessId = crypto.randomUUID();
       const memberId = crypto.randomUUID();
       const formattedPhone = `+${phone}`;
-      const defaultEmail = `${phone}@whatsapp.digitalwatchdog.ng`;
-      const hashedPassword = await bcrypt.hash('Password123!', 10);
+      const defaultEmail = `${phone}@whatsapp.univaswatchdog.com`;
+      const randomSecret = crypto.randomBytes(16).toString('hex');
+      const hashedPassword = await bcrypt.hash(randomSecret, 10);
 
-      // Create Business
       await conn.query(
         `INSERT INTO businesses (id, name, rc_number, address, verification_status, created_at, updated_at)
          VALUES (?, ?, ?, 'Registered via WhatsApp Assistant', 'unverified', NOW(), NOW())`,
         [businessId, businessName, rcNumber || null]
       );
 
-      // Create User
       await conn.query(
-        `INSERT INTO users (id, email, password_hash, full_name, phone, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+        `INSERT INTO users (
+          id, email, password_hash, full_name, phone, is_active,
+          phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version,
+          kyc_tier, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, TRUE, NOW(), NOW(), NOW(), '2.0', 'tier_1', NOW(), NOW())`,
         [userId, defaultEmail, hashedPassword, fullName, formattedPhone]
       );
 
-      // Link Member
       await conn.query(
         `INSERT INTO business_members (id, user_id, business_id, role, created_at)
          VALUES (?, ?, ?, 'owner', NOW())`,
@@ -195,46 +215,52 @@ Or visit our web portal to sign in: http://localhost:4200`;
 
       await conn.commit();
 
-      const welcomeText = 
+      const welcomeText =
 `🎉 *Welcome to Digital Watchdog, ${fullName}!*
 
-Your enterprise *${businessName}* has been verified and registered.
+Your workspace *${businessName}* is ready.
 
-You can now:
-• Type */deal create* to initiate a protected B2B escrow contract.
-• Type *STATUS* to inspect ongoing transactions.
-• Send a waybill photo or payment screenshot to log immutable audit proof.
+What you can do right here on WhatsApp:
+• Tap *New Deal* or type *new deal* to create a signed deal with your partner.
+• Tap *My Deals* or type *status* to check active deals.
+• Send a *photo or PDF* (waybill or bank transfer receipt) to attach tamper-evident proof.
 
-Type */help* anytime for assistance.`;
+Type *help* anytime to open this menu.`;
 
-      return whatsappClient.sendTextMessage(phone, welcomeText);
+      const buttons = [
+        { id: 'MENU_CREATE_DEAL', title: '➕ New Deal' },
+        { id: 'MENU_STATUS', title: '📋 My Deals' },
+        { id: 'MENU_HELP', title: '❓ Help' }
+      ];
+
+      return whatsappClient.sendQuickReplyButtons(phone, welcomeText, buttons);
     } catch (err) {
       await conn.rollback();
-      console.error('[Registration Error]', err);
-      return whatsappClient.sendTextMessage(phone, `⚠️ Registration failed: ${err.message}. Please try again.`);
+      console.error('[WhatsApp Registration Error]', err);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Registration could not be completed: ${err.message}. Please try again.`);
     } finally {
       conn.release();
     }
   }
 
   /**
-   * Help & Command Menu
+   * Help & Interactive Command Menu
    */
   static async sendHelpMenu(phone, identity) {
-    const name = identity?.user?.fullName || 'Partner';
-    const bizName = identity?.business?.name || 'Your Enterprise';
+    const bizName = identity?.business?.name || identity?.user?.fullName || 'Your Workspace';
+    const appUrl = SmsService.buildPublicUrl('/');
 
-    const text = 
+    const text =
 `🛡️ *Digital Watchdog Assistant* (${bizName})
 
-Available WhatsApp Actions:
-• *STATUS* or */deals* — View all active transactions & upcoming milestones
-• */deal create* — Start a new protected contract with another business
-• */deal [REF]* — View contract terms & milestone status (e.g. /deal DW-2026)
-• 📷 *Send Photo/PDF* — Attach waybill or bank payment screenshot
-• */help* — Show this guidance menu
+Choose an option below or send a message:
+• *My Deals* (or *status*) — View active deals & latest updates
+• *New Deal* (or */deal create*) — Create a deal and invite your partner
+• */deal [REF]* — Inspect a deal by reference (e.g. /deal DW-DEAL-2026)
+• 📷 *Send Photo/PDF* — Attach delivery proof or payment receipt
+• *cancel* — Exit an active step
 
-_Web Workspace:_ http://localhost:4200`;
+_Web App:_ ${appUrl}`;
 
     const buttons = [
       { id: 'MENU_STATUS', title: '📋 My Deals' },
@@ -248,19 +274,19 @@ _Web Workspace:_ http://localhost:4200`;
   /**
    * 1. Deal Initiation Step 1: Prompt for Details
    */
-  static async promptDealCreation(phone, identity) {
+  static async promptDealCreation(phone, _identity) {
     chatSession.setSession(phone, 'AWAITING_DEAL_DETAILS', {});
 
-    const text = 
-`📝 *Initiate New Escrow Agreement*
+    const text =
+`📝 *Start a New Watchdog Deal*
 
-Please reply with your deal details in this format:
-*[Title], [Counterparty Phone], [Amount] [Currency]*
+Reply with your deal details separated by commas:
+*[Item/Service], [Partner Phone], [Amount] [Currency], [Short Terms]*
 
 *Example:*
-600 Bags Dangote Cement, 08033334444, 6300000 NGN
+iPhone 15 Pro 256GB, 08033334444, 950000 NGN, Original sealed box inspected on delivery
 
-_Type /help to cancel._`;
+_Type *cancel* anytime to exit._`;
 
     return whatsappClient.sendTextMessage(phone, text);
   }
@@ -273,41 +299,41 @@ _Type /help to cancel._`;
     if (parts.length < 3) {
       return whatsappClient.sendTextMessage(
         phone,
-        `⚠️ Invalid format. Please reply with: [Title], [Counterparty Phone], [Amount] [Currency]\n\nExample:\n600 Bags Cement, 08033334444, 6300000 NGN`
+        `⚠️ Please include at least 3 fields separated by commas:\n*[Item/Service], [Partner Phone], [Amount] [Currency], [Short Terms]*\n\nExample:\niPhone 15 Pro, 08033334444, 950000 NGN, Inspected on delivery\n\nType *cancel* to exit.`
       );
     }
 
     const title = parts[0];
     const counterpartyRawPhone = parts[1];
     const amountCurrencyStr = parts[2];
+    const customTerms = parts.slice(3).join(', ').trim();
 
     const amountTokens = amountCurrencyStr.split(/\s+/);
     const amountVal = parseFloat(amountTokens[0].replace(/[^0-9.]/g, ''));
     const currencyVal = (amountTokens[1] || 'NGN').toUpperCase();
 
     if (!title || title.length < 3) {
-      return whatsappClient.sendTextMessage(phone, `⚠️ Deal title is too short. Please provide a descriptive title.`);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Deal title is too short. Please provide a clear title.`);
     }
 
     if (isNaN(amountVal) || amountVal <= 0) {
-      return whatsappClient.sendTextMessage(phone, `⚠️ Invalid amount. Please specify a positive numerical value.`);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Invalid amount. Please enter a positive number (e.g. 950000 NGN).`);
     }
 
     const counterpartyNormalized = normalizePhoneNumber(counterpartyRawPhone);
-    if (!counterpartyNormalized) {
-      return whatsappClient.sendTextMessage(phone, `⚠️ Invalid counterparty phone number format.`);
+    if (!counterpartyNormalized || counterpartyNormalized.length < 8) {
+      return whatsappClient.sendTextMessage(phone, `⚠️ Invalid partner phone number. Example: 08033334444 or +2348033334444.`);
     }
 
-    // Resolve Counterparty Business
+    // Resolve or provision counterparty business
     let counterpartyBizId = null;
-    let counterpartyBizName = 'Counterparty Enterprise';
+    let counterpartyBizName = `Partner (+${counterpartyNormalized})`;
     const counterpartyIdentity = await this.resolveUser(counterpartyNormalized);
 
     if (counterpartyIdentity.isKnown) {
       counterpartyBizId = counterpartyIdentity.business.id;
-      counterpartyBizName = counterpartyIdentity.business.name;
+      counterpartyBizName = counterpartyIdentity.business.name || counterpartyIdentity.user.fullName;
     } else {
-      // Auto-create provisional business for the recipient
       const provisionalBizId = crypto.randomUUID();
       const provisionalUserId = crypto.randomUUID();
       const provisionalMemberId = crypto.randomUUID();
@@ -315,13 +341,13 @@ _Type /help to cancel._`;
       await pool.query(
         `INSERT INTO businesses (id, name, verification_status, created_at, updated_at)
          VALUES (?, ?, 'unverified', NOW(), NOW())`,
-        [provisionalBizId, `Enterprise (+${counterpartyNormalized})`]
+        [provisionalBizId, `Partner (+${counterpartyNormalized})`]
       );
 
       await pool.query(
-        `INSERT INTO users (id, email, password_hash, full_name, phone, created_at, updated_at)
-         VALUES (?, ?, 'N/A', ?, ?, NOW(), NOW())`,
-        [provisionalUserId, `${counterpartyNormalized}@whatsapp.digitalwatchdog.ng`, `Partner (+${counterpartyNormalized})`, `+${counterpartyNormalized}`]
+        `INSERT INTO users (id, email, password_hash, full_name, phone, is_active, created_at, updated_at)
+         VALUES (?, ?, 'N/A', ?, ?, TRUE, NOW(), NOW())`,
+        [provisionalUserId, `${counterpartyNormalized}@whatsapp.univaswatchdog.com`, `Partner (+${counterpartyNormalized})`, `+${counterpartyNormalized}`]
       );
 
       await pool.query(
@@ -331,83 +357,72 @@ _Type /help to cancel._`;
       );
 
       counterpartyBizId = provisionalBizId;
-      counterpartyBizName = `Partner (+${counterpartyNormalized})`;
     }
 
-    // Call DealService to create the deal
-    const terms = `Mutual B2B escrow agreement created via Digital Watchdog WhatsApp Assistant. Funds and deliveries secured until verified milestone completion.`;
+    const terms =
+      customTerms ||
+      `Direct peer-to-peer agreement created via Digital Watchdog WhatsApp Assistant. Parties agree to document delivery and direct payment receipts on Watchdog.`;
 
     try {
+      // DealService.createDeal already records Version 1, SHA-256 terms_hash, creator's acceptance, and awaiting_acceptance status
       const dealResult = await DealService.createDeal({
         creatorBusinessId: identity.business.id,
         userId: identity.user.id,
+        creatorRole: 'buyer',
         title,
-        description: `B2B Escrow Agreement initiated by ${identity.business.name} via WhatsApp.`,
+        description: `Deal initiated by ${identity.user.fullName || identity.business.name} via WhatsApp.`,
         amount: amountVal,
         currency: currencyVal,
         termsText: terms,
-        counterpartyBusinessId: counterpartyBizId
+        counterpartyBusinessId: counterpartyBizId,
+        counterpartyPhone: `+${counterpartyNormalized}`,
+        ipAddress: 'whatsapp-cloud-api',
+        userAgent: 'WhatsApp Business Cloud API'
       });
 
-      // Automatically seed two starter obligations for milestone accountability
-      const ob1Id = crypto.randomUUID();
-      const ob2Id = crypto.randomUUID();
-      const in5Days = new Date(Date.now() + 5 * 86400000).toISOString().split('T')[0];
-      const in10Days = new Date(Date.now() + 10 * 86400000).toISOString().split('T')[0];
-
+      // Advance deal to awaiting_acceptance since invite is sent immediately on WhatsApp
       await pool.query(
-        `INSERT INTO obligations (id, deal_id, title, description, responsible_business_id, due_date, status, created_at)
-         VALUES 
-         (?, ?, 'Consignment Delivery & Waybill', 'Dispatch agreed goods and upload signed proof of delivery / waybill.', ?, ?, 'not_started', NOW()),
-         (?, ?, 'Final Quality Inspection & Escrow Settle', 'Confirm goods match specifications and release escrow settlement.', ?, ?, 'not_started', NOW())`,
-        [ob1Id, dealResult.id, identity.business.id, in5Days, ob2Id, dealResult.id, counterpartyBizId, in10Days]
-      );
-
-      // Record Creator's acceptance of Version 1 and advance deal to 'awaiting_acceptance'
-      const creatorAcceptanceId = crypto.randomUUID();
-      await pool.query(
-        `INSERT INTO agreement_acceptances (id, version_id, business_id, user_id, accepted_at, ip_address)
-         VALUES (?, ?, ?, ?, NOW(), '127.0.0.1 (WhatsApp Assistant)')`,
-        [creatorAcceptanceId, dealResult.agreement_version.id, identity.business.id, identity.user.id]
-      );
-
-      await pool.query(
-        "UPDATE deals SET status = 'awaiting_acceptance', updated_at = NOW() WHERE id = ?",
+        "UPDATE deals SET status = 'awaiting_acceptance', updated_at = NOW() WHERE id = ? AND status = 'draft'",
         [dealResult.id]
       );
 
-      // Clear session state
       chatSession.clearSession(phone);
 
       const formattedAmount = `${currencyVal === 'USD' ? '$' : '₦'}${amountVal.toLocaleString()}`;
+      const dealUrl = SmsService.buildPublicUrl(`/d/${dealResult.id}`);
+      const senderLabel = identity.user.fullName || identity.business.name;
+      const partnerDisplay = counterpartyBizName.includes(counterpartyNormalized)
+        ? counterpartyBizName
+        : `${counterpartyBizName} (+${counterpartyNormalized})`;
 
-      // Notify Creator
-      const creatorConfirmation = 
-`✅ *Deal #${dealResult.reference_no} Created!*
+      const creatorConfirmation =
+`✅ *Deal #${dealResult.reference_no} Created*
 
-📋 *Title:* ${title}
-💰 *Escrow Value:* ${formattedAmount}
-🏢 *Counterparty:* ${counterpartyBizName} (+${counterpartyNormalized})
-⏳ *Status:* Awaiting Counterparty Acceptance
+📋 *Item/Service:* ${title}
+💰 *Agreed Value:* ${formattedAmount}
+🤝 *Partner:* ${partnerDisplay}
+⏳ *Status:* Awaiting Partner Signature
 
-An instant WhatsApp invitation has been sent to +${counterpartyNormalized}.`;
+Share link: ${dealUrl}`;
 
       await whatsappClient.sendTextMessage(phone, creatorConfirmation);
 
-      // Dispatch Invitation to Counterparty with Interactive Buttons
-      const inviteText = 
-`🔔 *New Escrow Contract Invitation*
+      // Dispatch interactive WhatsApp invite to counterparty
+      const inviteText =
+`🔔 *New Deal Invitation on Digital Watchdog*
 
-*${identity.business.name}* has invited you to a secured B2B deal on Digital Watchdog:
+*${senderLabel}* created a deal with you on Digital Watchdog:
 
 📄 *Deal:* #${dealResult.reference_no} — ${title}
-💰 *Value:* ${formattedAmount}
-🛡️ *Escrow Terms:* Payment protected until milestone proof is certified.
+💰 *Agreed Value:* ${formattedAmount}
+📝 *Terms:* ${terms}
 
-Please review and confirm to activate escrow protections:`;
+_Note: Watchdog records signed proof only and never holds funds._
+Tap below to review or respond:`;
 
       const buttons = [
         { id: `ACCEPT_DEAL_${dealResult.id}_${dealResult.agreement_version.id}`, title: '✅ Accept Terms' },
+        { id: `VIEW_TERMS_${dealResult.id}`, title: '📄 View Terms' },
         { id: `DECLINE_DEAL_${dealResult.id}`, title: '❌ Decline' }
       ];
 
@@ -415,15 +430,15 @@ Please review and confirm to activate escrow protections:`;
 
       return { success: true, dealId: dealResult.id, reference_no: dealResult.reference_no };
     } catch (err) {
-      console.error('[Deal Creation Error]', err);
-      return whatsappClient.sendTextMessage(phone, `⚠️ Failed to create deal: ${err.message}`);
+      console.error('[WhatsApp Deal Creation Error]', err);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Could not create deal: ${err.message}`);
     }
   }
 
   /**
    * 2. Two-Party Quick Acceptance
    */
-  static async handleAcceptDeal(phone, identity, dealId, versionId) {
+  static async handleAcceptDeal(phone, identity, dealId, _versionId) {
     try {
       const [deals] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
       if (deals.length === 0) {
@@ -431,26 +446,25 @@ Please review and confirm to activate escrow protections:`;
       }
       const deal = deals[0];
 
-      // Call Core DealService to accept
       const acceptResult = await DealService.acceptDeal({
         dealId,
         businessId: identity.business.id,
         userId: identity.user.id,
-        ipAddress: '127.0.0.1 (WhatsApp Meta Bot)'
+        ipAddress: 'whatsapp-cloud-api',
+        userAgent: 'WhatsApp Business Cloud API'
       });
 
-      // Confirm to accepting party
       const formattedAmount = `${deal.currency === 'USD' ? '$' : '₦'}${Number(deal.amount).toLocaleString()}`;
+      const dealUrl = SmsService.buildPublicUrl(`/deals/${deal.id}`);
+
       await whatsappClient.sendTextMessage(
         phone,
-        `✅ You accepted the terms for *#${deal.reference_no}*!\n🎉 Escrow protections are locked.`
+        `✅ You signed the agreed terms for *#${deal.reference_no}* (${formattedAmount}).\n\nBoth parties can now upload delivery proof and direct payment receipts here or at ${dealUrl}`
       );
 
-      // If deal transitioned to active, alert both parties
       if (acceptResult.deal_status === 'active') {
-        // Look up creator phone
         const [creators] = await pool.query(
-          `SELECT u.phone, b.name AS creator_name 
+          `SELECT u.phone, u.full_name, b.name AS creator_name 
            FROM users u
            JOIN business_members bm ON u.id = bm.user_id
            JOIN businesses b ON bm.business_id = b.id
@@ -458,42 +472,65 @@ Please review and confirm to activate escrow protections:`;
           [deal.creator_business_id]
         );
 
-        const activationNotice = 
-`🎉 *Deal #${deal.reference_no} is now ACTIVE!*
+        const signerName = identity.user.fullName || identity.business.name;
+        const activationNotice =
+`🎉 *Deal #${deal.reference_no} is now ACTIVE*
 
-*${identity.business.name}* has signed the agreement.
-📋 *Contract:* ${deal.title} (${formattedAmount})
-🎯 *Milestones:* 2 accountability tasks scheduled.
+*${signerName}* signed the agreement.
+📋 *Deal:* ${deal.title} (${formattedAmount})
+🔗 *Workspace:* ${dealUrl}
 
-Work and delivery may now proceed under cryptographic escrow protection.`;
+You can now send delivery photos or payment receipts directly in this chat to attach timestamped proof.`;
 
         if (creators.length > 0 && creators[0].phone) {
           const creatorPhone = normalizePhoneNumber(creators[0].phone);
-          await whatsappClient.sendTextMessage(creatorPhone, activationNotice);
+          if (creatorPhone && creatorPhone !== phone) {
+            await whatsappClient.sendTextMessage(creatorPhone, activationNotice);
+          }
         }
       }
 
       return { success: true, status: acceptResult.deal_status };
     } catch (err) {
-      console.error('[Accept Deal Error]', err);
-      return whatsappClient.sendTextMessage(phone, `⚠️ Unable to accept terms: ${err.message}`);
+      console.error('[WhatsApp Accept Deal Error]', err);
+      const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+      if (err.code === 'SELLER_VERIFICATION_REQUIRED' || /verify/i.test(err.message || '')) {
+        return whatsappClient.sendTextMessage(
+          phone,
+          `🪪 One-time seller identity verification is required before signing your first deal.\n\nComplete quick Face + ID verification here and sign in seconds:\n${dealUrl}`
+        );
+      }
+      return whatsappClient.sendTextMessage(phone, `⚠️ Unable to sign deal: ${err.message}`);
     }
   }
 
   /**
-   * Decline Deal Invitation
+   * Decline Deal Invitation (tenant-isolated to deal participants only)
    */
   static async handleDeclineDeal(phone, identity, dealId) {
+    const [deals] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
+    if (deals.length === 0) {
+      return whatsappClient.sendTextMessage(phone, '⚠️ Deal not found.');
+    }
+    const deal = deals[0];
+    const isParticipant =
+      deal.creator_business_id === identity.business.id ||
+      deal.counterparty_business_id === identity.business.id;
+
+    if (!isParticipant) {
+      return whatsappClient.sendTextMessage(phone, '⚠️ You are not a participant on this deal.');
+    }
+
     await pool.query("UPDATE deals SET status = 'cancelled', updated_at = NOW() WHERE id = ?", [dealId]);
-    return whatsappClient.sendTextMessage(phone, '❌ You have declined this deal invitation. The deal has been closed.');
+    return whatsappClient.sendTextMessage(phone, `❌ You declined deal *#${deal.reference_no}*. The deal has been cancelled.`);
   }
 
   /**
-   * View Terms Summary
+   * View Terms Summary (tenant-isolated)
    */
   static async handleViewTerms(phone, identity, dealId) {
     const [rows] = await pool.query(
-      `SELECT d.reference_no, d.title, d.amount, d.currency, av.terms_text
+      `SELECT d.reference_no, d.title, d.amount, d.currency, d.creator_business_id, d.counterparty_business_id, av.terms_text
        FROM deals d
        JOIN agreement_versions av ON d.id = av.deal_id AND d.current_version = av.version_number
        WHERE d.id = ?`,
@@ -505,15 +542,20 @@ Work and delivery may now proceed under cryptographic escrow protection.`;
     }
 
     const t = rows[0];
-    const text = 
+    if (t.creator_business_id !== identity.business.id && t.counterparty_business_id !== identity.business.id) {
+      return whatsappClient.sendTextMessage(phone, '⚠️ You do not have access to this deal.');
+    }
+
+    const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+    const text =
 `📄 *Terms for Deal #${t.reference_no}*
 *Title:* ${t.title}
-*Value:* ${t.currency} ${Number(t.amount).toLocaleString()}
+*Agreed Value:* ${t.currency} ${Number(t.amount).toLocaleString()}
 
 *Agreement Clauses:*
 ${t.terms_text}
 
-Reply with */accept* or tap the button above to sign.`;
+View full deal & SHA-256 record: ${dealUrl}`;
 
     return whatsappClient.sendTextMessage(phone, text);
   }
@@ -522,7 +564,6 @@ Reply with */accept* or tap the button above to sign.`;
    * 3. Evidence & Photo Ingestion
    */
   static async handleMediaUpload(phone, identity, media) {
-    // Find active obligations for the user's business
     const [obligations] = await pool.query(
       `SELECT o.id, o.title, o.due_date, d.id AS deal_id, d.reference_no, d.title AS deal_title
        FROM obligations o
@@ -531,12 +572,11 @@ Reply with */accept* or tap the button above to sign.`;
          AND d.status = 'active'
          AND o.status IN ('not_started', 'in_progress', 'submitted_for_review')
        ORDER BY o.due_date ASC
-       LIMIT 4`,
+       LIMIT 3`,
       [identity.business.id, identity.business.id]
     );
 
     if (obligations.length === 0) {
-      // Find any active deal to attach as general evidence
       const [deals] = await pool.query(
         `SELECT id, reference_no, title FROM deals 
          WHERE (creator_business_id = ? OR counterparty_business_id = ?) AND status = 'active'
@@ -547,27 +587,24 @@ Reply with */accept* or tap the button above to sign.`;
       if (deals.length === 0) {
         return whatsappClient.sendTextMessage(
           phone,
-          '📎 Photo received! However, you currently have no active deals to attach this proof to.'
+          '📎 File received, but you have no active deals right now. Type *new deal* to start one first.'
         );
       }
 
-      // Automatically attach to the active deal
-      return this.executeEvidenceSave(phone, identity, deals[0].id, null, media, deals[0].reference_no, 'General Proof');
+      return this.executeEvidenceSave(phone, identity, deals[0].id, null, media, deals[0].reference_no, 'Deal Proof');
     }
 
-    // Save media metadata to session
     chatSession.setSession(phone, 'AWAITING_EVIDENCE_OBLIGATION', { media, obligations });
 
-    // Present Quick Reply buttons (up to 3) or interactive list
     const buttons = obligations.slice(0, 3).map(ob => ({
       id: `ATTACH_EVID_${ob.deal_id}_${ob.id}`,
-      title: `${ob.reference_no.slice(-6)}: ${ob.title.slice(0, 10)}`
+      title: `${ob.reference_no.slice(-5)} ${ob.title}`.slice(0, 20)
     }));
 
-    const text = 
-`📷 *Waybill / Evidence Ingestion*
+    const text =
+`📷 *Proof Received*
 
-We received your document. Which active deliverable would you like to attach this photo to?`;
+Which active deal item would you like to attach this file to?`;
 
     return whatsappClient.sendQuickReplyButtons(phone, text, buttons);
   }
@@ -584,7 +621,7 @@ We received your document. Which active deliverable would you like to attach thi
     const [deals] = await pool.query('SELECT reference_no FROM deals WHERE id = ?', [dealId]);
     const dealRef = deals[0]?.reference_no || 'Deal';
 
-    let taskTitle = 'General Deliverable';
+    let taskTitle = 'Deal Proof';
     if (obligationId) {
       const [obs] = await pool.query('SELECT title FROM obligations WHERE id = ?', [obligationId]);
       if (obs.length > 0) taskTitle = obs[0].title;
@@ -598,7 +635,6 @@ We received your document. Which active deliverable would you like to attach thi
    */
   static async executeEvidenceSave(phone, identity, dealId, obligationId, media, dealRef, taskTitle) {
     try {
-      // Download bytes from Meta Graph API (or mock)
       const downloaded = await whatsappClient.downloadMediaBuffer(media.id);
 
       const fileObj = {
@@ -608,7 +644,6 @@ We received your document. Which active deliverable would you like to attach thi
         buffer: downloaded.buffer
       };
 
-      // Save via pluggable StorageService
       const stored = await storageService.saveFile(fileObj, dealId);
       const evidenceId = crypto.randomUUID();
 
@@ -635,7 +670,6 @@ We received your document. Which active deliverable would you like to attach thi
           ]
         );
 
-        // Advance obligation status to 'submitted_for_review' if attached
         if (obligationId) {
           await conn.query(
             "UPDATE obligations SET status = 'submitted_for_review', updated_at = NOW() WHERE id = ?",
@@ -665,23 +699,24 @@ We received your document. Which active deliverable would you like to attach thi
         conn.release();
       }
 
-      // Confirm to uploader
-      const confirmationText = 
-`✅ *Evidence Certified on Ledger!*
+      const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+      const confirmationText =
+`✅ *Proof Logged on Watchdog Timeline*
 
 📄 *File:* ${stored.fileName}
-🎯 *Deliverable:* ${taskTitle}
+🎯 *Item:* ${taskTitle}
 🛡️ *Deal:* #${dealRef}
 
-The counterparty has been notified to inspect and release next milestone escrow funds.`;
+Your partner has been notified. View deal: ${dealUrl}`;
 
       await whatsappClient.sendTextMessage(phone, confirmationText);
 
       // Alert Counterparty
       const [dealRow] = await pool.query('SELECT creator_business_id, counterparty_business_id FROM deals WHERE id = ?', [dealId]);
-      const otherBizId = dealRow[0].creator_business_id === identity.business.id 
-        ? dealRow[0].counterparty_business_id 
-        : dealRow[0].creator_business_id;
+      const otherBizId =
+        dealRow[0].creator_business_id === identity.business.id
+          ? dealRow[0].counterparty_business_id
+          : dealRow[0].creator_business_id;
 
       if (otherBizId) {
         const [counterpartUsers] = await pool.query(
@@ -693,11 +728,12 @@ The counterparty has been notified to inspect and release next milestone escrow 
 
         if (counterpartUsers.length > 0 && counterpartUsers[0].phone) {
           const alertPhone = normalizePhoneNumber(counterpartUsers[0].phone);
-          const alertText = 
-`🔔 *New Evidence Submitted for #${dealRef}*
+          const uploaderName = identity.user.fullName || identity.business.name;
+          const alertText =
+`🔔 *New Proof Uploaded for #${dealRef}*
 
-*${identity.business.name}* uploaded proof for *${taskTitle}*.
-Inspect here: http://localhost:4200/deals/${dealId}`;
+*${uploaderName}* uploaded proof for *${taskTitle}*.
+Review on Watchdog: ${dealUrl}`;
 
           await whatsappClient.sendTextMessage(alertPhone, alertText);
         }
@@ -705,13 +741,13 @@ Inspect here: http://localhost:4200/deals/${dealId}`;
 
       return { success: true, evidenceId };
     } catch (err) {
-      console.error('[Evidence Save Error]', err);
-      return whatsappClient.sendTextMessage(phone, `⚠️ Failed saving evidence: ${err.message}`);
+      console.error('[WhatsApp Evidence Save Error]', err);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Could not save proof file: ${err.message}`);
     }
   }
 
   /**
-   * 4. Confirm Payment
+   * 4. Confirm Direct Payment Receipt
    */
   static async handleConfirmPayment(phone, identity, dealId, paymentId) {
     try {
@@ -724,29 +760,41 @@ Inspect here: http://localhost:4200/deals/${dealId}`;
       });
 
       const [payments] = await pool.query('SELECT reference_no, reported_amount, currency FROM payment_records WHERE id = ?', [paymentId]);
-      const [deals] = await pool.query('SELECT reference_no FROM deals WHERE id = ?', [dealId]);
       const p = payments[0] || {};
-      const d = deals[0] || {};
+      const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
 
       await whatsappClient.sendTextMessage(
         phone,
-        `✅ Payment *${p.reference_no}* confirmed! Escrow funds credited on ledger.`
+        `✅ Direct payment *${p.reference_no || ''}* confirmed on the Watchdog deal record.\nView summary: ${dealUrl}`
       );
 
       return { success: true, paymentId };
     } catch (err) {
-      console.error('[Confirm Payment Error]', err);
-      return whatsappClient.sendTextMessage(phone, `⚠️ Failed confirming payment: ${err.message}`);
+      console.error('[WhatsApp Confirm Payment Error]', err);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Could not confirm payment: ${err.message}`);
     }
   }
 
   /**
-   * Dispute Payment
+   * Flag / Dispute Direct Payment Receipt
    */
   static async handleDisputePayment(phone, identity, dealId, paymentId) {
+    const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
+    try {
+      await PaymentService.updatePaymentStatus({
+        dealId,
+        paymentId,
+        businessId: identity.business.id,
+        userId: identity.user.id,
+        status: 'disputed'
+      });
+    } catch (err) {
+      console.warn('[WhatsApp Dispute Payment Notice]:', err.message);
+    }
+
     return whatsappClient.sendTextMessage(
       phone,
-      `⚠️ Payment marked as disputed. Our compliance team has placed this transaction on temporary hold. Please visit the Dispute Center at http://localhost:4200/deals/${dealId}`
+      `⚠️ Payment receipt has been marked as disputed on the deal record. Share your notes and evidence with your partner at ${dealUrl}`
     );
   }
 
@@ -776,38 +824,23 @@ Inspect here: http://localhost:4200/deals/${dealId}`;
     );
 
     if (deals.length === 0) {
-      return whatsappClient.sendTextMessage(
+      return whatsappClient.sendQuickReplyButtons(
         phone,
-        `📋 You have no active contracts at this time.\n\nType */deal create* to launch a protected deal.`
+        `📋 You have no active deals yet.\n\nTap *New Deal* below to create your first deal.`,
+        [{ id: 'MENU_CREATE_DEAL', title: '➕ New Deal' }]
       );
     }
 
-    let report = `📋 *Active Transactions (${deals.length})*:\n\n`;
+    let report = `📋 *Your Recent Deals (${deals.length})*:\n\n`;
 
     for (const d of deals) {
-      const partner = d.partner_name || 'Counterparty';
+      const partner = d.partner_name || 'Partner pending';
       const formattedAmount = `${d.currency === 'USD' ? '$' : '₦'}${Number(d.amount).toLocaleString()}`;
-      const statusBadge = d.status.toUpperCase().replace('_', ' ');
+      const statusBadge = d.status.toUpperCase().replace(/_/g, ' ');
 
       report += `*#${d.reference_no}* (${partner}) — *${statusBadge}*\n`;
-      report += `• Title: ${d.title}\n`;
-      report += `• Value: ${formattedAmount}\n`;
-
-      // Find next pending obligation
-      const [obs] = await pool.query(
-        `SELECT title, due_date FROM obligations 
-         WHERE deal_id = ? AND status != 'completed' 
-         ORDER BY due_date ASC LIMIT 1`,
-        [d.id]
-      );
-
-      if (obs.length > 0) {
-        const dueDate = new Date(obs[0].due_date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-        report += `• Next: ${obs[0].title} (Due: ${dueDate})\n`;
-      } else if (d.status === 'awaiting_acceptance') {
-        report += `• Action: Review and sign agreement\n`;
-      }
-      report += `\n`;
+      report += `• ${d.title} (${formattedAmount})\n`;
+      report += `• ${SmsService.buildPublicUrl(`/deals/${d.id}`)}\n\n`;
     }
 
     report += `Reply with */deal [REFERENCE]* for full details.`;
@@ -832,35 +865,32 @@ Inspect here: http://localhost:4200/deals/${dealId}`;
     );
 
     if (deals.length === 0) {
-      return whatsappClient.sendTextMessage(phone, `⚠️ Contract "${dealRef}" not found in your transactions.`);
+      return whatsappClient.sendTextMessage(phone, `⚠️ Deal "${dealRef}" was not found in your account.`);
     }
 
     const d = deals[0];
     const formattedAmount = `${d.currency === 'USD' ? '$' : '₦'}${Number(d.amount).toLocaleString()}`;
+    const dealUrl = SmsService.buildPublicUrl(`/deals/${d.id}`);
 
-    const [obs] = await pool.query('SELECT title, status, due_date FROM obligations WHERE deal_id = ?', [d.id]);
+    const [obs] = await pool.query('SELECT title, status FROM obligations WHERE deal_id = ?', [d.id]);
     const completedCount = obs.filter(o => o.status === 'completed').length;
 
-    let text = 
-`📄 *Contract #${d.reference_no}*
+    const text =
+`📄 *Deal #${d.reference_no}*
 *Title:* ${d.title}
-*Value:* ${formattedAmount}
-*Status:* ${d.status.toUpperCase()}
-*Initiator:* ${d.creator_name}
+*Agreed Value:* ${formattedAmount}
+*Status:* ${d.status.toUpperCase().replace(/_/g, ' ')}
+*Creator:* ${d.creator_name}
 *Partner:* ${d.counterparty_name || 'Pending'}
-*Milestones:* ${completedCount} of ${obs.length} Completed
-
-*Deliverables:*
-${obs.map(o => `• [${o.status === 'completed' ? '✓' : '⏳'}] ${o.title}`).join('\n') || 'None'}
-
-_Workspace:_ http://localhost:4200/deals/${d.id}`;
+${obs.length > 0 ? `*Items Completed:* ${completedCount} of ${obs.length}\n` : ''}
+_Open in Watchdog:_ ${dealUrl}`;
 
     return whatsappClient.sendTextMessage(phone, text);
   }
 
   /**
    * 6. Outbound Notification Dispatcher
-   * Called proactively by core system events (e.g. payment.recorded, obligation.overdue, etc.)
+   * Called proactively by system events (when live Meta WhatsApp Cloud API is active)
    */
   static async dispatchOutboundNotification(eventType, data) {
     try {
@@ -881,7 +911,6 @@ _Workspace:_ http://localhost:4200/deals/${d.id}`;
       if (deals.length === 0) return;
       const deal = deals[0];
 
-      // Fetch creator & counterparty phone numbers
       const [participants] = await pool.query(
         `SELECT u.phone, bm.business_id, u.full_name
          FROM users u
@@ -895,21 +924,19 @@ _Workspace:_ http://localhost:4200/deals/${d.id}`;
 
       const creatorPhone = creatorUsers[0]?.phone ? normalizePhoneNumber(creatorUsers[0].phone) : null;
       const counterpartyPhone = counterpartyUsers[0]?.phone ? normalizePhoneNumber(counterpartyUsers[0].phone) : null;
+      const dealUrl = SmsService.buildPublicUrl(`/deals/${deal.id}`);
 
-      // Event Routing
       if (eventType === 'payment.reported') {
-        // Alert payee / supplier with 1-click confirmation buttons
-        const targetPhone = creatorPhone; // Or supplier
+        const targetPhone = creatorPhone;
         if (targetPhone) {
           const amount = data.reported_amount || data.expected_amount || 0;
           const ref = data.reference_no || 'PAY-REF';
-          const msg = 
-`💰 *Payment Reported: Deal #${deal.reference_no}*
+          const msg =
+`💰 *Payment Receipt Logged: Deal #${deal.reference_no}*
 
-Buyer reported *${deal.currency} ${Number(amount).toLocaleString()}* transferred.
-Reference: *${ref}*.
+Your partner logged a direct payment of *${deal.currency} ${Number(amount).toLocaleString()}* (Ref: *${ref}*).
 
-Please verify funds in your corporate account:`;
+Confirm once received: ${dealUrl}`;
 
           const buttons = [
             { id: `CONFIRM_PAYMENT_${deal.id}_${data.payment_id || data.id}`, title: '✅ Confirm Receipt' },
@@ -919,11 +946,10 @@ Please verify funds in your corporate account:`;
           await whatsappClient.sendQuickReplyButtons(targetPhone, msg, buttons);
         }
       } else if (eventType === 'obligation.overdue') {
-        const msg = 
-`⚠️ *DEADLINE ALERT: Deal #${deal.reference_no}*
+        const msg =
+`🔔 *Deal Update: #${deal.reference_no}*
 
-Milestone deliverable *"${data.title || 'Contract Task'}"* is now OVERDUE.
-Please upload proof of work or submit a revised timeline immediately.`;
+The scheduled date for *"${data.title || 'Deal deliverable'}"* has passed. You can upload proof or add an update here: ${dealUrl}`;
 
         if (creatorPhone) await whatsappClient.sendTextMessage(creatorPhone, msg);
         if (counterpartyPhone) await whatsappClient.sendTextMessage(counterpartyPhone, msg);

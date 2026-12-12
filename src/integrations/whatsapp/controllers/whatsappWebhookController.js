@@ -1,13 +1,23 @@
 /**
  * WhatsApp Meta Webhook Controller
- * Handles Meta Cloud API handshake, webhook ingestion, and local development mock testing
+ * Handles Meta Cloud API handshake, HMAC-SHA256 webhook verification, message ingestion,
+ * status diagnostics, and local-only mock testing.
  */
+import crypto from 'crypto';
 import { parseIncomingWebhook } from '../services/messageParser.js';
 import { ConversationEngine } from '../services/conversationEngine.js';
 import whatsappClient from '../services/whatsappClient.js';
 import { sendSuccess, sendError } from '../../../utils/response.js';
 
 export class WhatsappWebhookController {
+  /**
+   * GET /api/v1/integrations/whatsapp/status
+   * Public non-secret readiness check for WhatsApp Cloud API connection
+   */
+  static getStatus(_req, res) {
+    return sendSuccess(res, whatsappClient.getStatus());
+  }
+
   /**
    * GET /api/v1/integrations/whatsapp/webhook
    * Meta Cloud API Webhook Verification Handshake
@@ -29,11 +39,34 @@ export class WhatsappWebhookController {
   }
 
   /**
+   * Verifies Meta X-Hub-Signature-256 header when WHATSAPP_APP_SECRET is configured
+   */
+  static isSignatureValid(req) {
+    const appSecret = (process.env.WHATSAPP_APP_SECRET || '').trim();
+    if (!appSecret) return true; // Optional until user configures Meta App Secret
+
+    const headerSig = req.headers['x-hub-signature-256'];
+    if (!headerSig || !headerSig.startsWith('sha256=') || !req.rawBody) {
+      return false;
+    }
+
+    const expected = 'sha256=' + crypto.createHmac('sha256', appSecret).update(req.rawBody).digest('hex');
+    const a = Buffer.from(headerSig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  /**
    * POST /api/v1/integrations/whatsapp/webhook
    * Ingests Meta notifications (messages, buttons, media)
-   * Responds HTTP 200 immediately, then processes asynchronously
+   * Verifies signature (if WHATSAPP_APP_SECRET is set), responds HTTP 200 immediately, then processes asynchronously
    */
   static async handleIncomingWebhook(req, res) {
+    if (!WhatsappWebhookController.isSignatureValid(req)) {
+      console.warn('❌ [WhatsApp Webhook] Rejected request with invalid X-Hub-Signature-256');
+      return res.sendStatus(401);
+    }
+
     // 1. Immediately return HTTP 200 to prevent Meta retry storm
     res.status(200).json({ status: 'ok' });
 
@@ -45,6 +78,8 @@ export class WhatsappWebhookController {
 
       for (const msg of messages) {
         try {
+          // Send read receipt (blue ticks) immediately without blocking bot reply
+          whatsappClient.markMessageAsRead(msg.messageId).catch(() => {});
           await ConversationEngine.processMessage(msg);
         } catch (msgErr) {
           console.error('[WhatsApp Message Processing Error]', msgErr);
@@ -57,10 +92,13 @@ export class WhatsappWebhookController {
 
   /**
    * POST /api/v1/integrations/whatsapp/mock-incoming
-   * Local Developer / Automated Testing Endpoint
-   * Allows simulating incoming WhatsApp payloads directly and returning bot responses
+   * Local Development / Automated Testing Endpoint (disabled in production for security)
    */
   static async handleMockIncoming(req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock WhatsApp endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
+
     try {
       const { from, text, payload, type = 'text', media, senderName } = req.body;
 
@@ -80,12 +118,8 @@ export class WhatsappWebhookController {
         raw: req.body
       };
 
-      // Clear previous replies for this phone number to isolate this step's output
       const beforeCount = whatsappClient.getAllMockMessages().length;
-
       const result = await ConversationEngine.processMessage(standardizedMsg);
-
-      // Collect replies dispatched during this message execution
       const allMock = whatsappClient.getAllMockMessages();
       const newReplies = allMock.slice(beforeCount);
 
@@ -103,18 +137,24 @@ export class WhatsappWebhookController {
   }
 
   /**
-   * GET /api/v1/integrations/whatsapp/mock-history
+   * GET /api/v1/integrations/whatsapp/mock-history (disabled in production)
    */
   static getMockHistory(req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock WhatsApp endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     const { to } = req.query;
     const history = to ? whatsappClient.getMockMessagesFor(to) : whatsappClient.getAllMockMessages();
     return sendSuccess(res, { count: history.length, messages: history });
   }
 
   /**
-   * POST /api/v1/integrations/whatsapp/mock-clear
+   * POST /api/v1/integrations/whatsapp/mock-clear (disabled in production)
    */
-  static clearMockHistory(req, res) {
+  static clearMockHistory(_req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock WhatsApp endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     whatsappClient.clearMockHistory();
     return sendSuccess(res, { cleared: true });
   }

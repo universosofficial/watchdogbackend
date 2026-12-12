@@ -1,22 +1,63 @@
 /**
  * WhatsApp Meta Cloud API Client & Mock Dispatcher
- * Sends interactive messages, quick-reply buttons, text, and downloads media.
+ * Reads environment variables dynamically so dotenv / Railway runtime updates always apply.
+ * Sends interactive messages, quick-reply buttons, lists, read receipts, text, and downloads media.
  */
 import { normalizePhoneNumber } from './messageParser.js';
 
 export class WhatsappClient {
   constructor() {
-    this.phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || 'mock_phone_number_id';
-    this.apiToken = process.env.WHATSAPP_API_TOKEN || 'mock_api_token';
-    this.apiVersion = process.env.WHATSAPP_API_VERSION || 'v19.0';
-    this.useMock = process.env.USE_WHATSAPP_MOCK === 'true' || !process.env.WHATSAPP_API_TOKEN;
-
     // In-memory record of sent messages for local testing and assertions
     this.mockSentMessages = [];
   }
 
+  get phoneNumberId() {
+    return (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  }
+
+  get apiToken() {
+    return (process.env.WHATSAPP_API_TOKEN || '').trim();
+  }
+
+  get apiVersion() {
+    return (process.env.WHATSAPP_API_VERSION || 'v22.0').trim();
+  }
+
+  get displayNumber() {
+    return (process.env.WHATSAPP_DISPLAY_NUMBER || '').trim();
+  }
+
+  get useMock() {
+    if (process.env.USE_WHATSAPP_MOCK === 'true') return true;
+    const token = this.apiToken;
+    const phoneId = this.phoneNumberId;
+    if (!token || token.startsWith('mock_') || !phoneId || phoneId.startsWith('mock_')) {
+      return true;
+    }
+    return false;
+  }
+
   get isMock() {
     return this.useMock;
+  }
+
+  /**
+   * Non-sensitive readiness summary for health/diagnostics
+   */
+  getStatus() {
+    const cleanNum = this.displayNumber.replace(/[^0-9]/g, '');
+    return {
+      mode: this.useMock ? 'mock' : 'live',
+      configured: !this.useMock,
+      api_version: this.apiVersion,
+      phone_number_id_configured: Boolean(this.phoneNumberId && !this.phoneNumberId.startsWith('mock_')),
+      api_token_configured: Boolean(this.apiToken && !this.apiToken.startsWith('mock_')),
+      verify_token_configured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN),
+      app_secret_configured: Boolean(process.env.WHATSAPP_APP_SECRET),
+      display_number: this.displayNumber || null,
+      chat_link: cleanNum ? `https://wa.me/${cleanNum}?text=Hi%20Watchdog` : null,
+      webhook_url: 'https://watchdogbackend-production.up.railway.app/api/v1/integrations/whatsapp/webhook'
+    };
   }
 
   /**
@@ -50,34 +91,44 @@ export class WhatsappClient {
     return { success: true, messageId: record.id, mock: true };
   }
 
-  /**
-   * Get all mock sent messages
-   */
   getAllMockMessages() {
     return [...this.mockSentMessages];
   }
 
-  /**
-   * Get mock sent messages for a specific recipient
-   */
   getMockMessagesFor(to) {
     const normalizedTo = normalizePhoneNumber(to);
     return this.mockSentMessages.filter(m => m.to === normalizedTo);
   }
 
-  /**
-   * Get the most recent mock message sent to a recipient
-   */
   getLastMockMessage(to) {
     const msgs = this.getMockMessagesFor(to);
     return msgs.length > 0 ? msgs[msgs.length - 1] : null;
   }
 
-  /**
-   * Clear mock history
-   */
   clearMockHistory() {
     this.mockSentMessages = [];
+  }
+
+  /**
+   * Mark an incoming WhatsApp message as read (instant blue checkmarks for user)
+   */
+  async markMessageAsRead(messageId) {
+    if (this.useMock || !messageId || String(messageId).startsWith('wamid.mock')) {
+      return { success: true, mock: true };
+    }
+
+    const url = `https://graph.facebook.com/${this.apiVersion}/${this.phoneNumberId}/messages`;
+    const payload = {
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: messageId
+    };
+
+    try {
+      return await this.executeApiRequest(url, payload);
+    } catch {
+      return { success: false };
+    }
   }
 
   /**
@@ -111,7 +162,7 @@ export class WhatsappClient {
   }
 
   /**
-   * Send Quick Reply Buttons (Meta allows up to 3 interactive buttons)
+   * Send Quick Reply Buttons (Meta allows up to 3 interactive buttons, max 20 chars per title)
    */
   async sendQuickReplyButtons(to, bodyText, buttons = []) {
     const normalizedTo = normalizePhoneNumber(to);
@@ -125,7 +176,6 @@ export class WhatsappClient {
       });
     }
 
-    // Meta API limits quick reply buttons to 3 items
     const formattedButtons = buttons.slice(0, 3).map((btn) => ({
       type: 'reply',
       reply: {
@@ -197,7 +247,6 @@ export class WhatsappClient {
    */
   async downloadMediaBuffer(mediaId) {
     if (this.useMock || !mediaId || String(mediaId).startsWith('mock_')) {
-      // Return valid 1x1 PNG buffer for testing with Cloudinary and image decoders
       const validPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
       const buf = Buffer.from(validPngBase64, 'base64');
       return {
@@ -207,7 +256,6 @@ export class WhatsappClient {
       };
     }
 
-    // 1. Fetch media URL from Graph API
     const metaUrl = `https://graph.facebook.com/${this.apiVersion}/${mediaId}`;
     const metaRes = await fetch(metaUrl, {
       headers: { Authorization: `Bearer ${this.apiToken}` }
@@ -220,7 +268,6 @@ export class WhatsappClient {
     const metaData = await metaRes.json();
     const directUrl = metaData.url;
 
-    // 2. Download binary bytes
     const binRes = await fetch(directUrl, {
       headers: { Authorization: `Bearer ${this.apiToken}` }
     });
@@ -251,10 +298,10 @@ export class WhatsappClient {
         body: JSON.stringify(payload)
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        console.error('[WhatsApp Client Error]', data);
-        throw new Error(data?.error?.message || 'Meta Cloud API call failed');
+        console.error('[WhatsApp Client Error]', response.status, data);
+        throw new Error(data?.error?.message || `Meta Cloud API HTTP ${response.status}`);
       }
 
       return data;
