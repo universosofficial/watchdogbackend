@@ -22,6 +22,12 @@ export async function recordPayment(req, res, next) {
       paid_at,
       payment_method,
       paymentMethod,
+      payment_type,
+      paymentType,
+      installment_label,
+      installmentLabel,
+      confirm_immediately,
+      confirmImmediately,
       external_reference,
       externalReference,
       transfer_timestamp,
@@ -36,6 +42,7 @@ export async function recordPayment(req, res, next) {
       beneficiaryMatchConfirmed,
       obligation_id,
       notes,
+      payer_notes,
       payer_business_id,
       recipient_business_id
     } = req.body;
@@ -50,6 +57,9 @@ export async function recordPayment(req, res, next) {
       referenceNo: reference_no,
       externalReference: external_reference || externalReference || null,
       paymentMethod: payment_method || paymentMethod || 'bank_transfer',
+      paymentType: payment_type || paymentType || 'full',
+      installmentLabel: installment_label || installmentLabel || null,
+      confirmImmediately: Boolean(confirm_immediately || confirmImmediately),
       transferTimestamp: transfer_timestamp || transferTimestamp || null,
       destinationBankName: destination_bank_name || destinationBankName || null,
       destinationAccountNumber: destination_account_number || destinationAccountNumber || null,
@@ -58,7 +68,7 @@ export async function recordPayment(req, res, next) {
       evidenceId: evidence_id || evidenceId || null,
       paidAt: paid_at,
       obligationId: obligation_id,
-      notes,
+      notes: notes || payer_notes || null,
       payerBusinessId: payer_business_id,
       recipientBusinessId: recipient_business_id
     });
@@ -72,14 +82,15 @@ export async function recordPayment(req, res, next) {
 export async function updatePaymentStatus(req, res, next) {
   try {
     const { dealId, paymentId } = req.params;
-    const { status } = req.body;
+    const { status, attestation_statement, confirmation_notes } = req.body;
 
     const result = await PaymentService.updatePaymentStatus({
       dealId,
       paymentId,
       businessId: req.businessId,
       userId: req.userId,
-      status
+      status,
+      attestationStatement: attestation_statement || confirmation_notes || null
     });
 
     return sendSuccess(res, result);

@@ -37,6 +37,42 @@ export class DealService {
   }
 
   /**
+   * Deterministically resolve buyer/seller business IDs and the caller's role for a deal.
+   */
+  static resolveDealRoles(deal, callerBusinessId) {
+    const isCreator = Boolean(callerBusinessId && deal.creator_business_id === callerBusinessId);
+    const creatorRole = deal.creator_role === 'seller'
+      ? 'seller'
+      : (deal.creator_role === 'buyer' ? 'buyer' : null);
+
+    let buyerBusinessId;
+    let sellerBusinessId;
+    let callerDealRole;
+
+    if (creatorRole === 'buyer') {
+      buyerBusinessId = deal.creator_business_id;
+      sellerBusinessId = deal.counterparty_business_id || null;
+      callerDealRole = isCreator ? 'buyer' : 'seller';
+    } else if (creatorRole === 'seller') {
+      sellerBusinessId = deal.creator_business_id;
+      buyerBusinessId = deal.counterparty_business_id || null;
+      callerDealRole = isCreator ? 'seller' : 'buyer';
+    } else {
+      buyerBusinessId = deal.creator_business_id;
+      sellerBusinessId = deal.counterparty_business_id || null;
+      callerDealRole = isCreator ? 'buyer' : 'seller';
+    }
+
+    return {
+      isCreator,
+      creatorRole,
+      buyerBusinessId,
+      sellerBusinessId,
+      callerDealRole
+    };
+  }
+
+  /**
    * Create a new draft deal and initial terms version
    */
   static async createDeal({
@@ -53,9 +89,11 @@ export class DealService {
     invitedPhone = null,
     expectedDeliveryDate = null,
     creatorRole = null,
+    dealType = 'product',
     ipAddress = null,
     userAgent = null
   }) {
+    const normalizedDealType = dealType === 'service' ? 'service' : 'product';
     if (!title || !title.trim()) {
       throw new AppError('Deal title is required', 400, 'MISSING_TITLE');
     }
@@ -151,15 +189,16 @@ export class DealService {
       // 1. Insert Deal record in 'draft' status
       await conn.query(
         `INSERT INTO deals (
-          id, reference_no, creator_business_id, creator_role, counterparty_business_id, invited_phone,
+          id, reference_no, creator_business_id, creator_role, deal_type, counterparty_business_id, invited_phone,
           title, description, amount, currency, status, current_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1, NOW(), NOW())`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1, NOW(), NOW())`,
         [
           dealId,
           referenceNo,
           creatorBusinessId,
           persona,
+          normalizedDealType,
           resolvedCounterpartyId,
           normPhone,
           title.trim(),
@@ -186,7 +225,7 @@ export class DealService {
         [crypto.randomUUID(), versionId, creatorBusinessId, userId, ipAddress, termsHashV1, userAgent]
       );
 
-      // 3. Auto-provision Delivery Obligation if expectedDeliveryDate specified
+      // 3. Auto-provision Delivery / Service Completion Obligation if expectedDeliveryDate specified
       if (expectedDeliveryDate) {
         const obligationId = crypto.randomUUID();
         const deliveryDate = new Date(expectedDeliveryDate);
@@ -194,9 +233,9 @@ export class DealService {
           const deliveryResponsible = persona === 'seller'
             ? creatorBusinessId
             : (resolvedCounterpartyId || creatorBusinessId);
-          const deliveryTitle = persona === 'seller'
-            ? 'Seller Delivery of Goods/Services'
-            : 'Counterparty Goods/Services Fulfillment';
+          const deliveryTitle = normalizedDealType === 'service'
+            ? 'Service Completion & Deliverable Handover'
+            : (persona === 'seller' ? 'Seller Delivery of Goods' : 'Counterparty Goods Fulfillment');
           await conn.query(
             `INSERT INTO obligations (
               id, deal_id, title, description, responsible_business_id,
@@ -301,6 +340,8 @@ export class DealService {
         reference_no: referenceNo,
         creator_business_id: creatorBusinessId,
         creator_role: persona,
+        deal_type: normalizedDealType,
+        caller_deal_role: persona,
         title: title.trim(),
         description: description ? description.trim() : null,
         amount: Number(amount),
@@ -360,6 +401,7 @@ export class DealService {
         d.status,
         d.current_version,
         d.creator_role,
+        d.deal_type,
         d.created_at,
         d.updated_at,
         b1.id AS creator_business_id,
@@ -393,15 +435,20 @@ export class DealService {
       [businessId, ...queryParams, limitNum, offset]
     );
 
-    const mappedDeals = deals.map(d => ({
-      ...d,
-      is_counterparty_verified: Boolean(d.is_counterparty_verified),
-      counterparty_verified: Boolean(d.is_counterparty_verified),
-      is_creator_verified: Boolean(d.is_creator_verified),
-      is_partner_verified: d.caller_role === 'creator' 
-        ? Boolean(d.is_counterparty_verified) 
-        : Boolean(d.is_creator_verified)
-    }));
+    const mappedDeals = deals.map(d => {
+      const roles = DealService.resolveDealRoles(d, businessId);
+      return {
+        ...d,
+        deal_type: d.deal_type || 'product',
+        caller_deal_role: roles.callerDealRole,
+        is_counterparty_verified: Boolean(d.is_counterparty_verified),
+        counterparty_verified: Boolean(d.is_counterparty_verified),
+        is_creator_verified: Boolean(d.is_creator_verified),
+        is_partner_verified: d.caller_role === 'creator'
+          ? Boolean(d.is_counterparty_verified)
+          : Boolean(d.is_creator_verified)
+      };
+    });
 
     return {
       count: total,
@@ -428,6 +475,7 @@ export class DealService {
         d.status,
         d.current_version,
         d.creator_role,
+        d.deal_type,
         d.created_at,
         d.updated_at,
         b1.id AS creator_business_id,
@@ -541,43 +589,73 @@ export class DealService {
       [dealId]
     );
 
+    // Import pre-signed URL helper so evidence photos, payment receipts, and delivery proofs
+    // render reliably across Web, cross-origin Vercel -> Railway, and Android APK webviews.
+    const { generatePreSignedEvidenceUrl } = await import('../controllers/evidenceController.js');
+    const signEvidence = (evId) => {
+      if (!evId) return null;
+      try {
+        return generatePreSignedEvidenceUrl(dealId, evId, 86400).url;
+      } catch {
+        return `/api/v1/deals/${dealId}/evidence/${evId}/download`;
+      }
+    };
+
+    const roles = DealService.resolveDealRoles(deal, businessId);
+
     // Fetch payments
     const [paymentRows] = await pool.query(
-      `SELECT p.*, e.file_name AS evidence_file_name, e.mime_type AS evidence_mime_type, e.file_size AS evidence_file_size
+      `SELECT p.*, e.file_name AS evidence_file_name, e.mime_type AS evidence_mime_type, e.file_size AS evidence_file_size,
+              rb.name AS recorded_by_business_name
        FROM payment_records p
        LEFT JOIN evidence_records e ON p.evidence_id = e.id
+       LEFT JOIN businesses rb ON p.recorded_by_business_id = rb.id
        WHERE p.deal_id = ?
        ORDER BY p.created_at DESC`,
       [dealId]
     );
 
-    const payments = paymentRows.map(p => ({
-      ...p,
-      receiptUrl: p.evidence_id ? `/api/v1/deals/${dealId}/evidence/${p.evidence_id}/download` : null
-    }));
+    const payments = paymentRows.map(p => {
+      const signedReceiptUrl = signEvidence(p.evidence_id);
+      return {
+        ...p,
+        payment_type: p.payment_type || 'full',
+        recorded_by_business_id: p.recorded_by_business_id || p.payer_business_id,
+        receiptUrl: signedReceiptUrl,
+        receipt_url: signedReceiptUrl
+      };
+    });
 
-    // Fetch deliveries / waybills
+    // Fetch deliveries / waybills / service completions
     const [deliveryRows] = await pool.query(
-      `SELECT d.*, e.file_name AS evidence_file_name, e.mime_type AS evidence_mime_type, e.file_size AS evidence_file_size
+      `SELECT d.*, e.file_name AS evidence_file_name, e.mime_type AS evidence_mime_type, e.file_size AS evidence_file_size,
+              rb.name AS recorded_by_business_name
        FROM delivery_records d
        LEFT JOIN evidence_records e ON d.evidence_id = e.id
+       LEFT JOIN businesses rb ON d.recorded_by_business_id = rb.id
        WHERE d.deal_id = ?
        ORDER BY d.created_at DESC`,
       [dealId]
     );
 
-    // Derive seller business id so delivery timeline accurately identifies sender vs recipient
-    const derivedSellerBusinessId = deal.creator_role === 'seller'
-      ? deal.creator_business_id
-      : (deal.creator_role === 'buyer' ? deal.counterparty_business_id : deal.creator_business_id);
+    const derivedSellerBusinessId = roles.sellerBusinessId || deal.creator_business_id;
 
-    const deliveries = deliveryRows.map(d => ({
-      ...d,
-      sender_business_id: derivedSellerBusinessId,
-      tracking_ref: d.delivery_reference,
-      carrier: (d.notes && d.notes.startsWith('Carrier: ')) ? d.notes.split(' | ')[0].replace('Carrier: ', '') : (d.notes || 'Courier / Handover'),
-      waybillPhotoUrl: d.evidence_id ? `/api/v1/deals/${dealId}/evidence/${d.evidence_id}/download` : null
-    }));
+    const deliveries = deliveryRows.map(d => {
+      const signedProofUrl = signEvidence(d.evidence_id);
+      const recordedByBiz = d.recorded_by_business_id || derivedSellerBusinessId;
+      return {
+        ...d,
+        recorded_by_business_id: recordedByBiz,
+        sender_business_id: derivedSellerBusinessId,
+        recipient_business_id: roles.buyerBusinessId,
+        tracking_ref: d.delivery_reference,
+        carrier: (d.notes && d.notes.startsWith('Carrier: ')) ? d.notes.split(' | ')[0].replace('Carrier: ', '') : (d.notes || (deal.deal_type === 'service' ? 'Service completion' : 'Courier / Handover')),
+        waybillPhotoUrl: signedProofUrl,
+        waybill_url: signedProofUrl,
+        seller_confirmed_at: d.seller_confirmed_at || (recordedByBiz === derivedSellerBusinessId ? d.created_at : null),
+        buyer_confirmed_at: d.buyer_confirmed_at || (['delivered', 'confirmed'].includes(d.status) ? (d.receipt_date || d.created_at) : null)
+      };
+    });
 
     // Fetch disputes
     const [disputes] = await pool.query(
@@ -594,38 +672,42 @@ export class DealService {
       [dealId]
     );
 
+    const linkedEvidenceIds = new Set([
+      ...paymentRows.map(p => p.evidence_id).filter(Boolean),
+      ...deliveryRows.map(d => d.evidence_id).filter(Boolean)
+    ]);
+
     const evidence = evidenceRows.map(e => ({
       ...e,
-      preview_url: `/api/v1/deals/${dealId}/evidence/${e.id}/download`
+      is_linked_receipt_or_delivery: linkedEvidenceIds.has(e.id),
+      preview_url: signEvidence(e.id)
     }));
 
-    // Determine seller/beneficiary banking anchor
-    const sellerParty = deal.counterparty_is_bank_verified
+    // Determine seller/beneficiary banking anchor deterministically from seller role
+    const sellerIsCreator = roles.sellerBusinessId === deal.creator_business_id;
+    const sellerBankVerified = sellerIsCreator ? Boolean(deal.creator_is_bank_verified) : Boolean(deal.counterparty_is_bank_verified);
+    const sellerBankName = sellerIsCreator ? deal.creator_bank_name : deal.counterparty_bank_name;
+    const sellerBankCode = sellerIsCreator ? deal.creator_bank_code : deal.counterparty_bank_code;
+    const sellerAccNum = sellerIsCreator ? deal.creator_verified_account_number : deal.counterparty_verified_account_number;
+    const sellerAccName = sellerIsCreator ? deal.creator_verified_account_name : deal.counterparty_verified_account_name;
+
+    const sellerParty = sellerBankVerified
       ? {
           isBankVerified: true,
-          bankName: deal.counterparty_bank_name,
-          bankCode: deal.counterparty_bank_code,
-          accountNumber: deal.counterparty_verified_account_number,
-          verifiedBeneficiary: deal.counterparty_verified_account_name,
+          bankName: sellerBankName,
+          bankCode: sellerBankCode,
+          accountNumber: sellerAccNum,
+          verifiedBeneficiary: sellerAccName,
           warning: 'Transfer funds ONLY to this verified beneficiary. Paying any other account violates transaction terms.'
         }
-      : (deal.creator_is_bank_verified
-          ? {
-              isBankVerified: true,
-              bankName: deal.creator_bank_name,
-              bankCode: deal.creator_bank_code,
-              accountNumber: deal.creator_verified_account_number,
-              verifiedBeneficiary: deal.creator_verified_account_name,
-              warning: 'Transfer funds ONLY to this verified beneficiary. Paying any other account violates transaction terms.'
-            }
-          : {
-              isBankVerified: false,
-              bankName: deal.counterparty_bank_name || deal.creator_bank_name || 'Unanchored Account',
-              bankCode: deal.counterparty_bank_code || deal.creator_bank_code || null,
-              accountNumber: deal.counterparty_verified_account_number || deal.creator_verified_account_number || null,
-              verifiedBeneficiary: deal.counterparty_verified_account_name || deal.creator_verified_account_name || null,
-              warning: '⚠️ UNANCHORED BENEFICIARY: The seller has not yet anchored their verified NUBAN bank account with Central Bank/NIBSS. Settle cautiously.'
-            });
+      : {
+          isBankVerified: false,
+          bankName: sellerBankName || 'Direct bank transfer',
+          bankCode: sellerBankCode || null,
+          accountNumber: sellerAccNum || null,
+          verifiedBeneficiary: sellerAccName || null,
+          warning: 'Confirm account details directly with the seller and upload your transfer receipt to the deal timeline.'
+        };
 
     return {
       deal: {
@@ -634,6 +716,10 @@ export class DealService {
         creator_business_id: deal.creator_business_id,
         creator_business_name: deal.creator_business_name,
         creator_role: deal.creator_role || null,
+        deal_type: deal.deal_type || 'product',
+        caller_deal_role: roles.callerDealRole,
+        buyer_business_id: roles.buyerBusinessId,
+        seller_business_id: roles.sellerBusinessId,
         counterparty_business_id: deal.counterparty_business_id,
         counterparty_business_name: deal.counterparty_business_name,
         title: deal.title,
@@ -645,6 +731,7 @@ export class DealService {
         created_at: deal.created_at,
         updated_at: deal.updated_at
       },
+      caller_deal_role: roles.callerDealRole,
       settlementDetails: sellerParty,
       settlement_details: sellerParty,
       access_role: callerRole,
@@ -703,6 +790,8 @@ export class DealService {
       acceptances_status: {
         version_id: currentVersion ? currentVersion.id : null,
         version_number: deal.current_version,
+        proposed_by_business_id: currentVersion ? currentVersion.created_by_business_id : null,
+        proposed_by_business_name: currentVersion ? currentVersion.created_by_business_name : null,
         creator_accepted: creatorAccepted,
         counterparty_accepted: counterpartyAccepted,
         fully_accepted: creatorAccepted && counterpartyAccepted,
@@ -731,6 +820,8 @@ export class DealService {
         d.currency,
         d.status,
         d.current_version,
+        d.creator_role,
+        d.deal_type,
         d.created_at,
         d.invited_phone,
         b1.id AS creator_business_id,
@@ -814,6 +905,8 @@ export class DealService {
         currency: deal.currency,
         status: deal.status,
         current_version: deal.current_version,
+        creator_role: deal.creator_role || null,
+        deal_type: deal.deal_type || 'product',
         created_at: deal.created_at,
         expected_delivery_date: expectedDeliveryDate
       },
@@ -975,28 +1068,43 @@ export class DealService {
       );
     }
 
-    const nextVersionNumber = deal.current_version + 1;
-    const nextVersionId = crypto.randomUUID();
+    const trimmedTerms = termsText.trim();
 
     const conn = await getConnection();
     try {
       await conn.beginTransaction();
+
+      // Lock deal row to compute next version atomically
+      const [lockedDeals] = await conn.query('SELECT * FROM deals WHERE id = ? FOR UPDATE', [dealId]);
+      if (lockedDeals.length === 0) {
+        throw new AppError('Deal not found', 404, 'DEAL_NOT_FOUND');
+      }
+      deal = lockedDeals[0];
+
+      // Prevent saving identical unchanged terms
+      const [latestVersions] = await conn.query(
+        'SELECT version_number, terms_text FROM agreement_versions WHERE deal_id = ? ORDER BY version_number DESC LIMIT 1',
+        [dealId]
+      );
+      if (latestVersions.length > 0 && String(latestVersions[0].terms_text || '').trim() === trimmedTerms) {
+        throw new AppError('Please edit the terms before saving a new revision.', 400, 'TERMS_UNCHANGED');
+      }
+
+      const nextVersionNumber = Math.max(Number(deal.current_version || 1), Number(latestVersions[0]?.version_number || 1)) + 1;
+      const nextVersionId = crypto.randomUUID();
 
       // 1. Insert new agreement version
       await conn.query(
         `INSERT INTO agreement_versions (
           id, deal_id, version_number, terms_text, created_by_business_id, created_at
         ) VALUES (?, ?, ?, ?, ?, NOW())`,
-        [nextVersionId, dealId, nextVersionNumber, termsText.trim(), businessId]
+        [nextVersionId, dealId, nextVersionNumber, trimmedTerms, businessId]
       );
 
       // 1b. Record proposing party's acceptance on the revised version ONLY if they are the Buyer or an already-verified Seller
       // (prevents an unverified Seller from bypassing one-time verification via terms revision)
-      const isCreatorProposer = deal.creator_business_id === businessId;
-      let proposerIsSeller = false;
-      if (deal.creator_role === 'buyer' || deal.creator_role === 'seller') {
-        proposerIsSeller = isCreatorProposer ? (deal.creator_role === 'seller') : (deal.creator_role === 'buyer');
-      }
+      const roles = DealService.resolveDealRoles(deal, businessId);
+      const proposerIsSeller = roles.callerDealRole === 'seller';
       let canAutoAcceptRevision = !proposerIsSeller;
       if (proposerIsSeller) {
         const [uRows] = await conn.query('SELECT is_biometric_verified, is_id_verified, id_status FROM users WHERE id = ?', [userId]);
@@ -1006,7 +1114,7 @@ export class DealService {
         canAutoAcceptRevision = bioOk && idOk;
       }
       if (canAutoAcceptRevision) {
-        const revisedTermsHash = crypto.createHash('sha256').update(termsText.trim()).digest('hex');
+        const revisedTermsHash = crypto.createHash('sha256').update(trimmedTerms).digest('hex');
         await conn.query(
           `INSERT INTO agreement_acceptances (
             id, version_id, business_id, user_id, accepted_at, ip_address, terms_hash, user_agent
@@ -1034,7 +1142,8 @@ export class DealService {
           new_version: nextVersionNumber,
           new_version_id: nextVersionId,
           previous_status: deal.status,
-          new_status: 'awaiting_acceptance'
+          new_status: 'awaiting_acceptance',
+          proposer_accepted: canAutoAcceptRevision
         },
         conn
       );
@@ -1056,25 +1165,25 @@ export class DealService {
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
           const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
-          const actionMsg = `${actorName} updated the terms (v${nextVersionNumber}) on your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). Review details: ${dealUrl}`;
+          const actionMsg = `${actorName} updated the terms (v${nextVersionNumber}) on your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). Review and confirm: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
         console.warn('[Deal Amendment SMS Notice Error]:', smsErr.message);
       }
 
-
-
-
       return {
         deal_id: dealId,
         previous_version: deal.current_version,
         current_version: nextVersionNumber,
+        new_version: nextVersionNumber,
         status: 'awaiting_acceptance',
+        proposer_accepted: canAutoAcceptRevision,
+        needs_counterparty_confirmation: true,
         version: {
           id: nextVersionId,
           version_number: nextVersionNumber,
-          terms_text: termsText.trim(),
+          terms_text: trimmedTerms,
           created_by_business_id: businessId
         }
       };

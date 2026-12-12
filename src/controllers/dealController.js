@@ -20,7 +20,8 @@ export async function createDeal(req, res, next) {
       counterparty_phone,
       invited_phone,
       expected_delivery_date,
-      creator_role
+      creator_role,
+      deal_type
     } = req.body;
 
     const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || null;
@@ -40,6 +41,7 @@ export async function createDeal(req, res, next) {
       invitedPhone: invited_phone,
       expectedDeliveryDate: expected_delivery_date,
       creatorRole: creator_role,
+      dealType: deal_type,
       ipAddress,
       userAgent
     });
@@ -106,7 +108,7 @@ export async function getDealById(req, res, next) {
 export async function updateTerms(req, res, next) {
   try {
     const { dealId } = req.params;
-    const { terms_text } = req.body;
+    const { terms_text, terms } = req.body;
 
     const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || null;
     const userAgent = String(req.headers['user-agent'] || '').slice(0, 250) || null;
@@ -115,7 +117,7 @@ export async function updateTerms(req, res, next) {
       dealId,
       businessId: req.businessId,
       userId: req.userId,
-      termsText: terms_text,
+      termsText: terms_text !== undefined ? terms_text : terms,
       ipAddress,
       userAgent
     });

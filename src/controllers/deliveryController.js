@@ -4,7 +4,18 @@ import { sendSuccess } from '../utils/response.js';
 export async function recordDelivery(req, res, next) {
   try {
     const { dealId } = req.params;
-    const { items_json, items, dispatch_date, delivery_reference, carrier, evidence_id, evidenceId, obligation_id, notes } = req.body;
+    const {
+      items_json,
+      items,
+      dispatch_date,
+      delivery_reference,
+      tracking_ref,
+      carrier,
+      evidence_id,
+      evidenceId,
+      obligation_id,
+      notes
+    } = req.body;
 
     const combinedNotes = carrier
       ? (notes ? `Carrier: ${carrier} | ${notes}` : `Carrier: ${carrier}`)
@@ -16,7 +27,7 @@ export async function recordDelivery(req, res, next) {
       userId: req.userId,
       items: items_json || items || [],
       dispatchDate: dispatch_date,
-      deliveryReference: delivery_reference,
+      deliveryReference: delivery_reference || tracking_ref || null,
       obligationId: obligation_id,
       evidenceId: evidence_id || evidenceId || null,
       notes: combinedNotes

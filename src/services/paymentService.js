@@ -9,7 +9,38 @@ export const PAYMENT_STATUSES = ['reported', 'acknowledged', 'confirmed', 'dispu
 
 export class PaymentService {
   /**
-   * Record an off-platform payment attestation entry in the deal ledger
+   * Deterministically resolve buyer (payer) and seller (recipient) business IDs for a deal
+   */
+  static resolvePartyRoles(deal, callerBusinessId) {
+    const creatorRole = deal.creator_role === 'seller'
+      ? 'seller'
+      : (deal.creator_role === 'buyer' ? 'buyer' : null);
+
+    let buyerBusinessId;
+    let sellerBusinessId;
+
+    if (creatorRole === 'buyer') {
+      buyerBusinessId = deal.creator_business_id;
+      sellerBusinessId = deal.counterparty_business_id || deal.creator_business_id;
+    } else if (creatorRole === 'seller') {
+      sellerBusinessId = deal.creator_business_id;
+      buyerBusinessId = deal.counterparty_business_id || deal.creator_business_id;
+    } else {
+      buyerBusinessId = deal.creator_business_id;
+      sellerBusinessId = deal.counterparty_business_id || deal.creator_business_id;
+    }
+
+    const isCallerSeller = Boolean(callerBusinessId && callerBusinessId === sellerBusinessId && sellerBusinessId !== buyerBusinessId)
+      || (creatorRole === 'seller' && callerBusinessId === deal.creator_business_id);
+    const isCallerBuyer = !isCallerSeller;
+
+    return { buyerBusinessId, sellerBusinessId, isCallerSeller, isCallerBuyer };
+  }
+
+  /**
+   * Record an off-platform payment attestation / receipt entry in the deal ledger.
+   * Supports BOTH Buyer (uploading transfer proof) and Seller (uploading payment receipt / credit slip),
+   * for either full payment or installments.
    */
   static async recordPayment({
     dealId,
@@ -21,6 +52,9 @@ export class PaymentService {
     referenceNo,
     externalReference = null,
     paymentMethod = 'bank_transfer',
+    paymentType = 'full',
+    installmentLabel = null,
+    confirmImmediately = false,
     sendingInstitution = null,
     recipientInstitution = null,
     paidAt = null,
@@ -45,20 +79,14 @@ export class PaymentService {
     }
 
     const deal = deals[0];
+    const { buyerBusinessId, sellerBusinessId, isCallerSeller } = PaymentService.resolvePartyRoles(deal, businessId);
 
-    // Determine payer and recipient businesses
-    let payer = payerBusinessId;
-    let recipient = recipientBusinessId;
-
-    if (!payer || !recipient) {
-      if (businessId === deal.counterparty_business_id) {
-        payer = deal.counterparty_business_id;
-        recipient = deal.creator_business_id;
-      } else {
-        payer = deal.creator_business_id;
-        recipient = deal.counterparty_business_id || deal.creator_business_id;
-      }
-    }
+    // Payer is always the Buyer; recipient is always the Seller (unless explicitly passed)
+    const payer = payerBusinessId || buyerBusinessId;
+    const recipient = recipientBusinessId || sellerBusinessId;
+    const normalizedPaymentType = (paymentType === 'installment' || paymentType === 'instalment')
+      ? 'installment'
+      : 'full';
 
     // Fetch recipient business banking anchor
     const [recipientBizRows] = await pool.query(
@@ -68,8 +96,8 @@ export class PaymentService {
     const recipientBiz = recipientBizRows[0];
 
     // NUBAN SETTLEMENT ENFORCEMENT:
-    // If recipient has an anchored bank account, enforce destination check
-    if (recipientBiz?.is_bank_verified && recipientBiz.verified_account_number) {
+    // If recipient has an anchored bank account, enforce destination check when buyer supplies a destination account
+    if (!isCallerSeller && recipientBiz?.is_bank_verified && recipientBiz.verified_account_number) {
       const cleanAnchor = String(recipientBiz.verified_account_number).trim();
       if (destinationAccountNumber) {
         const cleanDest = String(destinationAccountNumber).trim();
@@ -92,7 +120,17 @@ export class PaymentService {
     const expAmount = expectedAmount !== undefined ? Number(expectedAmount) : Number(reportedAmount);
     const repAmount = Number(reportedAmount);
     const effectivePaidAt = paidAt ? new Date(paidAt) : (transferTimestamp ? new Date(transferTimestamp) : new Date());
-    const finalExtRef = externalReference || referenceNo || `WIRE-${Date.now()}`;
+    const finalExtRef = (externalReference && String(externalReference).trim())
+      || (referenceNo && String(referenceNo).trim())
+      || `RCPT-${Date.now().toString().slice(-6)}`;
+
+    // Only the Seller (recipient) may mark their own uploaded payment receipt as immediately confirmed received
+    const shouldConfirmNow = Boolean(isCallerSeller && confirmImmediately);
+    const initialStatus = shouldConfirmNow ? 'confirmed' : 'reported';
+    const sellerDisplayName = recipientBiz?.name || 'Seller';
+    const initialAttestation = shouldConfirmNow
+      ? `I certify on behalf of ${sellerDisplayName} that ${repAmount} ${(currency || deal.currency).toUpperCase()} has been received and logged with receipt.`
+      : null;
 
     const conn = await getConnection();
     try {
@@ -101,12 +139,14 @@ export class PaymentService {
       await conn.query(
         `INSERT INTO payment_records (
           id, deal_id, obligation_id, expected_amount, reported_amount,
-          currency, payment_method, sending_institution, recipient_institution,
+          currency, payment_method, payment_type, installment_label,
+          sending_institution, recipient_institution,
           destination_bank_name, destination_account_number, destination_account_name,
-          beneficiary_match_confirmed, payer_business_id, recipient_business_id,
+          beneficiary_match_confirmed, payer_business_id, recipient_business_id, recorded_by_business_id,
           reference_no, evidence_id, external_reference,
-          status, paid_at, transfer_timestamp, reported_by_user_id, notes, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reported', ?, ?, ?, ?, NOW())`,
+          status, paid_at, transfer_timestamp, reported_by_user_id,
+          confirmed_by_user_id, confirmed_at, attestation_statement, notes, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${shouldConfirmNow ? 'NOW()' : 'NULL'}, ?, ?, NOW())`,
         [
           paymentId,
           dealId,
@@ -115,6 +155,8 @@ export class PaymentService {
           repAmount.toFixed(2),
           (currency || deal.currency).toUpperCase(),
           paymentMethod || 'bank_transfer',
+          normalizedPaymentType,
+          installmentLabel ? String(installmentLabel).trim().slice(0, 100) : null,
           sendingInstitution || null,
           recipientInstitution || null,
           finalDestBank,
@@ -123,30 +165,55 @@ export class PaymentService {
           isBeneficiaryConfirmed,
           payer,
           recipient,
-          referenceNo ? referenceNo.trim() : finalExtRef,
+          businessId,
+          referenceNo ? String(referenceNo).trim() : finalExtRef,
           evidenceId || null,
           finalExtRef,
+          initialStatus,
           effectivePaidAt,
           effectivePaidAt,
           userId,
-          notes ? notes.trim() : null
+          shouldConfirmNow ? userId : null,
+          initialAttestation,
+          notes ? String(notes).trim() : null
         ]
       );
+
+      if (shouldConfirmNow) {
+        const [[sumRow]] = await conn.query(
+          `SELECT COALESCE(SUM(reported_amount), 0) AS total_confirmed
+           FROM payment_records
+           WHERE deal_id = ? AND status = 'confirmed'`,
+          [dealId]
+        );
+        if (Number(sumRow?.total_confirmed || 0) >= Number(deal.amount || 0)) {
+          await conn.query(
+            `UPDATE obligations
+             SET status = 'completed', completion_date = COALESCE(completion_date, NOW()), updated_at = NOW()
+             WHERE deal_id = ? AND type = 'payment' AND status != 'completed'`,
+            [dealId]
+          );
+        }
+      }
 
       await ActivityService.logEvent(
         dealId,
         userId,
         businessId,
-        'payment.reported',
+        shouldConfirmNow ? 'payment.confirmed' : 'payment.reported',
         {
           payment_id: paymentId,
           reported_amount: repAmount,
           currency: (currency || deal.currency).toUpperCase(),
+          payment_type: normalizedPaymentType,
+          installment_label: installmentLabel || null,
           external_reference: finalExtRef,
           sending_institution: sendingInstitution,
           recipient_institution: recipientInstitution,
           payer_business_id: payer,
           recipient_business_id: recipient,
+          recorded_by_business_id: businessId,
+          evidence_id: evidenceId || null,
           obligation_id: obligationId || null
         },
         conn
@@ -168,7 +235,8 @@ export class PaymentService {
         const recipientPhone = otherParty?.phone || deal.invited_phone;
         if (recipientPhone) {
           const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
-          const actionMsg = `${actorName} logged a payment receipt of ${repAmount.toLocaleString()} ${currency || deal.currency} on your Digital Watchdog deal "${deal.title}". View details: ${dealUrl}`;
+          const typeDesc = normalizedPaymentType === 'installment' ? 'an installment payment receipt' : 'a payment receipt';
+          const actionMsg = `${actorName} logged ${typeDesc} of ${repAmount.toLocaleString()} ${currency || deal.currency} on your Digital Watchdog deal "${deal.title}". View details: ${dealUrl}`;
           SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
         }
       } catch (smsErr) {
@@ -183,21 +251,26 @@ export class PaymentService {
         reported_amount: repAmount,
         currency: (currency || deal.currency).toUpperCase(),
         payment_method: paymentMethod || 'bank_transfer',
+        payment_type: normalizedPaymentType,
+        installment_label: installmentLabel ? String(installmentLabel).trim().slice(0, 100) : null,
         sending_institution: sendingInstitution,
         recipient_institution: recipientInstitution,
         payer_business_id: payer,
         recipient_business_id: recipient,
+        recorded_by_business_id: businessId,
+        evidence_id: evidenceId || null,
         destination_bank_name: finalDestBank,
         destination_account_number: finalDestAccount,
         destination_account_name: finalDestName,
         beneficiary_match_confirmed: isBeneficiaryConfirmed,
         reference_no: referenceNo || finalExtRef,
         external_reference: finalExtRef,
-        status: 'reported',
+        status: initialStatus,
         paid_at: effectivePaidAt.toISOString(),
         transfer_timestamp: effectivePaidAt.toISOString(),
         reported_by_user_id: userId,
-        notes: notes ? notes.trim() : null,
+        confirmed_by_user_id: shouldConfirmNow ? userId : null,
+        notes: notes ? String(notes).trim() : null,
         created_at: new Date().toISOString()
       };
     } catch (err) {
@@ -209,7 +282,9 @@ export class PaymentService {
   }
 
   /**
-   * Update payment status (Seller verifies bank ledger & confirms with legal attestation)
+   * Update payment status:
+   * - If Buyer recorded the payment, ONLY the Seller (recipient) can confirm or dispute it.
+   * - If Seller recorded the payment proof, either the Seller (confirming receipt) or Buyer (acknowledging receipt) can confirm or dispute it.
    */
   static async updatePaymentStatus({ dealId, paymentId, businessId, userId, status, attestationStatement = null }) {
     if (!['acknowledged', 'confirmed', 'disputed'].includes(status)) {
@@ -230,11 +305,17 @@ export class PaymentService {
     }
 
     const payment = payments[0];
+    const recordedByBiz = payment.recorded_by_business_id || payment.payer_business_id;
+    const isSeller = payment.recipient_business_id === businessId;
+    const isBuyer = payment.payer_business_id === businessId;
+    const recordedBySeller = recordedByBiz === payment.recipient_business_id && payment.recipient_business_id !== payment.payer_business_id;
 
-    // Verification: Recipient business (Seller) must be the one confirming payment
-    if (payment.recipient_business_id && payment.recipient_business_id !== businessId) {
+    // Anti-fraud check:
+    // Buyer can NEVER self-confirm a payment they recorded themselves; ONLY the Seller confirms Buyer payments.
+    // When Seller uploaded a receipt as pending, Seller can confirm it cleared OR Buyer can confirm/dispute it.
+    if (!isSeller && !(isBuyer && recordedBySeller)) {
       throw new AppError(
-        'Access denied: Only the recipient seller business can confirm or dispute received payments',
+        'Access denied: Only the recipient seller can confirm or dispute this payment proof.',
         403,
         'FORBIDDEN_PAYMENT_CONFIRMATION'
       );
@@ -369,13 +450,19 @@ export class PaymentService {
       `SELECT pr.*, 
         pb.name as payer_business_name, 
         rb.name as recipient_business_name,
+        recb.name as recorded_by_business_name,
         ru.full_name as reported_by_user_name,
-        cu.full_name as confirmed_by_user_name
+        cu.full_name as confirmed_by_user_name,
+        e.file_name as evidence_file_name,
+        e.mime_type as evidence_mime_type,
+        e.file_size as evidence_file_size
        FROM payment_records pr
        LEFT JOIN businesses pb ON pr.payer_business_id = pb.id
        LEFT JOIN businesses rb ON pr.recipient_business_id = rb.id
+       LEFT JOIN businesses recb ON pr.recorded_by_business_id = recb.id
        LEFT JOIN users ru ON pr.reported_by_user_id = ru.id
        LEFT JOIN users cu ON pr.confirmed_by_user_id = cu.id
+       LEFT JOIN evidence_records e ON pr.evidence_id = e.id
        WHERE pr.deal_id = ?
        ORDER BY pr.created_at DESC`,
       [dealId]
