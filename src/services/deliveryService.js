@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import pool, { getConnection } from '../config/db.js';
 import { AppError } from '../utils/response.js';
 import ActivityService from './activityService.js';
-import SmsService from './integrations/smsService.js';
 
 export const DELIVERY_STATUSES = [
   'dispatched',
@@ -107,30 +106,6 @@ export class DeliveryService {
       );
 
       await conn.commit();
-
-      try {
-        const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
-           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
-           LEFT JOIN users u ON bm.user_id = u.id
-           WHERE b.id IN (?, ?)`,
-          [deal.creator_business_id, deal.counterparty_business_id]
-        );
-        const actorParty = bizUsers.find(b => b.business_id === businessId);
-        const otherParty = bizUsers.find(b => b.business_id !== businessId);
-        const actorName = SmsService.formatActorName(actorParty);
-        const recipientPhone = otherParty?.phone || deal.invited_phone;
-        if (recipientPhone) {
-          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
-          const verb = isService
-            ? (isSeller ? 'marked the service as completed' : 'confirmed the service was completed')
-            : (isSeller ? 'logged delivery proof' : 'marked the item as delivered');
-          const actionMsg = `${actorName} ${verb} for your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). View details: ${dealUrl}`;
-          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
-        }
-      } catch (smsErr) {
-        console.warn('[Delivery Dispatch SMS Error]:', smsErr.message);
-      }
 
       const nowIso = new Date().toISOString();
       return {
@@ -238,33 +213,6 @@ export class DeliveryService {
       );
 
       await conn.commit();
-
-      try {
-        if (deal) {
-          const [bizUsers] = await pool.query(
-            `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
-             LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
-             LEFT JOIN users u ON bm.user_id = u.id
-             WHERE b.id IN (?, ?)`,
-            [deal.creator_business_id, deal.counterparty_business_id]
-          );
-          const actorParty = bizUsers.find(b => b.business_id === businessId);
-          const otherParty = bizUsers.find(b => b.business_id !== businessId);
-          const actorName = SmsService.formatActorName(actorParty);
-          const recipientPhone = otherParty?.phone || deal.invited_phone;
-          if (recipientPhone) {
-            const isService = deal.deal_type === 'service';
-            const statusLabel = isPositiveConfirm
-              ? (isService ? 'confirmed service completed' : 'confirmed delivered')
-              : 'noted with a discrepancy';
-            const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
-            const actionMsg = `${actorName} ${statusLabel} on your Digital Watchdog deal "${deal.title}" (Ref: ${deal.reference_no}). View details: ${dealUrl}`;
-            SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
-          }
-        }
-      } catch (smsErr) {
-        console.warn('[Delivery Status SMS Error]:', smsErr.message);
-      }
 
       const [updated] = await pool.query('SELECT * FROM delivery_records WHERE id = ?', [deliveryId]);
       return {

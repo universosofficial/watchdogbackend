@@ -3,7 +3,6 @@ import pool, { getConnection } from '../config/db.js';
 import { AppError } from '../utils/response.js';
 import ActivityService from './activityService.js';
 import TrustRadarService from './trustRadarService.js';
-import SmsService from './integrations/smsService.js';
 
 export const PAYMENT_STATUSES = ['reported', 'acknowledged', 'confirmed', 'disputed'];
 
@@ -221,28 +220,6 @@ export class PaymentService {
 
       await conn.commit();
 
-      try {
-        const [bizUsers] = await pool.query(
-          `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
-           LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
-           LEFT JOIN users u ON bm.user_id = u.id
-           WHERE b.id IN (?, ?)`,
-          [deal.creator_business_id, deal.counterparty_business_id]
-        );
-        const actorParty = bizUsers.find(b => b.business_id === businessId);
-        const otherParty = bizUsers.find(b => b.business_id !== businessId);
-        const actorName = SmsService.formatActorName(actorParty);
-        const recipientPhone = otherParty?.phone || deal.invited_phone;
-        if (recipientPhone) {
-          const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
-          const typeDesc = normalizedPaymentType === 'installment' ? 'an installment payment receipt' : 'a payment receipt';
-          const actionMsg = `${actorName} logged ${typeDesc} of ${repAmount.toLocaleString()} ${currency || deal.currency} on your Digital Watchdog deal "${deal.title}". View details: ${dealUrl}`;
-          SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
-        }
-      } catch (smsErr) {
-        console.warn('[Payment Record SMS Error]:', smsErr.message);
-      }
-
       return {
         id: paymentId,
         deal_id: dealId,
@@ -389,32 +366,6 @@ export class PaymentService {
       );
 
       await conn.commit();
-
-      try {
-        const [dealRows] = await pool.query('SELECT * FROM deals WHERE id = ?', [dealId]);
-        if (dealRows.length > 0) {
-          const d = dealRows[0];
-          const [bizUsers] = await pool.query(
-            `SELECT b.id AS business_id, b.name, u.full_name, u.phone FROM businesses b
-             LEFT JOIN business_members bm ON bm.business_id = b.id AND bm.role = 'owner'
-             LEFT JOIN users u ON bm.user_id = u.id
-             WHERE b.id IN (?, ?)`,
-            [d.creator_business_id, d.counterparty_business_id]
-          );
-          const actorParty = bizUsers.find(b => b.business_id === businessId);
-          const otherParty = bizUsers.find(b => b.business_id !== businessId);
-          const actorName = SmsService.formatActorName(actorParty);
-          const recipientPhone = otherParty?.phone || d.invited_phone;
-          if (recipientPhone) {
-            const statusLabel = status === 'confirmed' ? 'confirmed received' : (status === 'disputed' ? 'disputed' : status);
-            const dealUrl = SmsService.buildPublicUrl(`/deals/${dealId}`);
-            const actionMsg = `${actorName} marked the payment of ${payment.reported_amount} ${payment.currency} on your Digital Watchdog deal "${d.title}" as ${statusLabel}. View details: ${dealUrl}`;
-            SmsService.sendSms(recipientPhone, actionMsg).catch(() => {});
-          }
-        }
-      } catch (smsErr) {
-        console.warn('[Payment Status SMS Error]:', smsErr.message);
-      }
 
       // Re-evaluate trust score for both businesses
       if (isConfirmed) {

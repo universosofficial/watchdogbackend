@@ -381,11 +381,31 @@ class SmsService {
   }
 
   /**
-   * Formats the sender's display name for personalized, non-spam transactional SMS.
+   * Sanitizes text to plain GSM-7 ASCII so telecom gateways never downgrade to 70-char UCS-2 Unicode segments.
    */
-  static formatActorName(actor, fallback = 'Your trading partner') {
-    const raw = (actor?.full_name || actor?.name || '').trim();
-    return raw || fallback;
+  static sanitizeSmsAscii(text, maxLen = null) {
+    let clean = String(text || '')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u2013\u2014]/g, '-')
+      .replace(/[^\x20-\x7E]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (maxLen && clean.length > maxLen) {
+      clean = clean.slice(0, maxLen).trim();
+    }
+    return clean;
+  }
+
+  /**
+   * Formats the sender's display name for personalized, non-spam single-segment SMS.
+   */
+  static formatActorName(actor, fallback = 'Your partner') {
+    const raw = typeof actor === 'string'
+      ? actor
+      : (actor?.full_name || actor?.name || '');
+    const clean = this.sanitizeSmsAscii(raw, 22);
+    return clean || fallback;
   }
 
   /**
@@ -403,15 +423,43 @@ class SmsService {
   }
 
   /**
-   * Dispatch Deal Invitation SMS to Counterparty via Robase.dev
-   * Follows Robase anti-spam guidelines: names sender, explains context, calm tone, univaswatchdog.com link only.
+   * Builds a single-segment (<=160 GSM-7 chars) Deal Invite SMS following Robase anti-spam rules:
+   * names sender, explains why recipient is getting it, calm tone, univaswatchdog.com link only.
    */
-  static async sendDealInviteSms({ phone, dealTitle, dealRef, creatorName, link, dealId }) {
-    const cleanName = (creatorName || 'Your trading partner').trim();
+  static buildDealInviteMessage({ creatorName, dealRef, link, dealId }) {
+    const cleanName = this.formatActorName(creatorName, 'Your partner');
     const safeLink = dealId
       ? this.buildPublicUrl(`/d/${dealId}`)
       : (link && /^https:\/\/(www\.)?univaswatchdog\.com\//i.test(link) ? link : this.buildPublicUrl('/'));
-    const message = `${cleanName} created a deal with you on Digital Watchdog for "${dealTitle}" (Ref: ${dealRef}). Review the deal details: ${safeLink}`;
+    const cleanRef = this.sanitizeSmsAscii(dealRef, 15);
+    const refPart = cleanRef ? ` (${cleanRef})` : '';
+    return `${cleanName} created a deal with you on Digital Watchdog${refPart}. Review: ${safeLink}`;
+  }
+
+  /**
+   * Dispatch Deal Invitation SMS to Counterparty via Robase.dev (single SMS segment <=160 chars)
+   */
+  static async sendDealInviteSms({ phone, dealTitle, dealRef, creatorName, link, dealId }) {
+    const message = this.buildDealInviteMessage({ creatorName, dealRef, link, dealId });
+    return this.sendSms(phone, message);
+  }
+
+  /**
+   * Builds a single-segment (<=160 GSM-7 chars) Dispute Opened SMS for high-urgency offline alert.
+   */
+  static buildDisputeOpenedMessage({ actorName, dealRef, dealId }) {
+    const cleanName = this.formatActorName(actorName, 'Your partner');
+    const safeLink = this.buildPublicUrl(`/deals/${dealId}`);
+    const cleanRef = this.sanitizeSmsAscii(dealRef, 15);
+    const refPart = cleanRef ? ` (${cleanRef})` : '';
+    return `${cleanName} reported an issue on Digital Watchdog${refPart}. Reply: ${safeLink}`;
+  }
+
+  /**
+   * Dispatch high-priority Dispute Opened SMS to Counterparty via Robase.dev (single SMS segment <=160 chars)
+   */
+  static async sendDisputeOpenedSms({ phone, actorName, dealRef, dealId }) {
+    const message = this.buildDisputeOpenedMessage({ actorName, dealRef, dealId });
     return this.sendSms(phone, message);
   }
 }
