@@ -28,6 +28,14 @@ export function globalErrorHandler(err, req, res, next) {
     return sendError(res, 'Malformed JSON in request body', 'INVALID_JSON', 400);
   }
 
+  // Handle Multer upload errors cleanly (file too large, unexpected field, etc.)
+  if (err.name === 'MulterError') {
+    const msg = err.code === 'LIMIT_FILE_SIZE'
+      ? 'Uploaded file is too large. Please upload a smaller image or PDF.'
+      : err.message;
+    return sendError(res, msg, err.code || 'UPLOAD_ERROR', 400);
+  }
+
   // Handle MySQL Duplicate Key Entry (e.g., unique email or reference)
   if (err.code === 'ER_DUP_ENTRY') {
     return sendError(res, 'A record with that unique identifier already exists', 'CONFLICT', 409);
@@ -36,6 +44,12 @@ export function globalErrorHandler(err, req, res, next) {
   // Handle operational AppError
   if (err.isOperational) {
     return sendError(res, err.message, err.code, err.statusCode, err.details);
+  }
+
+  // Handle explicit 4xx client errors thrown by services (e.g. KycService / SmsService setting err.status = 400..499)
+  const explicitStatus = Number(err.statusCode || err.status);
+  if (explicitStatus >= 400 && explicitStatus < 500) {
+    return sendError(res, err.message, err.code || 'BAD_REQUEST', explicitStatus, err.details);
   }
 
   // Fallback for unhandled unexpected exceptions

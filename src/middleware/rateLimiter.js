@@ -22,7 +22,7 @@ function createRateLimitHandler(message, code) {
  */
 export const globalRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 300, // 300 requests per 15 minutes
+  max: 1200, // Supports multi-tab / office-WiFi live polling without false 429s
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
@@ -36,7 +36,7 @@ export const globalRateLimiter = rateLimit({
  */
 export const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 40,
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
@@ -50,7 +50,7 @@ export const authRateLimiter = rateLimit({
  */
 export const otpRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 6, // 6 OTP requests per 15 minutes
+  max: 20, // Allows shared-WiFi/office onboarding while still capping SMS abuse
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
@@ -64,7 +64,7 @@ export const otpRateLimiter = rateLimit({
  */
 export const biometricRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 10, // 10 biometric attempts per 15 minutes
+  max: 20, // 20 biometric attempts per 15 minutes
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(

@@ -144,10 +144,14 @@ export async function listEvidence(req, res, next) {
 const SIGNED_MEDIA_SECRET = process.env.JWT_SECRET || 'secure_signed_media_secret_change_in_prod';
 
 /**
- * Generate a cryptographically signed, time-limited URL for secure evidence viewing
+ * Generate a cryptographically signed, time-limited URL for secure evidence viewing.
+ * Buckets expiration timestamps to stable windows (6h for long-lived previews, 5m for short links)
+ * so repeated live deal polling returns identical URLs -> preserves Express 304 ETags and browser image caching.
  */
 export function generatePreSignedEvidenceUrl(dealId, evidenceId, expiresInSeconds = 900) {
-  const expires = Math.floor(Date.now() / 1000) + expiresInSeconds;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const bucketSeconds = expiresInSeconds >= 3600 ? 6 * 3600 : 300;
+  const expires = Math.ceil((nowSec + expiresInSeconds) / bucketSeconds) * bucketSeconds;
   const data = `${dealId}:${evidenceId}:${expires}`;
   const sig = crypto.createHmac('sha256', SIGNED_MEDIA_SECRET).update(data).digest('hex');
   return {
@@ -229,6 +233,7 @@ export async function downloadEvidence(req, res, next) {
       res.setHeader('Content-Length', evidence.file_size);
     }
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
 
     stream.pipe(res);
   } catch (error) {

@@ -209,6 +209,26 @@ export async function uploadGovernmentId(req, res, next) {
       return sendError(res, 'Government ID type and ID number are required.', 'MISSING_FIELDS', 400);
     }
 
+    // Validate ID type & format BEFORE uploading document bytes to cloud storage
+    const cleanType = String(id_type).toLowerCase().trim();
+    const cleanNum = String(id_number).trim().toUpperCase();
+    const allowedTypes = new Set(['nin', 'drivers_license', 'voters_card', 'passport']);
+    if (!allowedTypes.has(cleanType)) {
+      return sendError(res, "Unsupported Government ID type. Allowed: NIN, Driver's License, Voter's Card, Passport.", 'INVALID_ID_TYPE', 400);
+    }
+    if (cleanType === 'nin' && !/^\d{11}$/.test(cleanNum)) {
+      return sendError(res, 'Invalid NIN format. National Identification Number must be exactly 11 numeric digits.', 'INVALID_NIN_FORMAT', 400);
+    }
+    if (cleanType === 'drivers_license' && !/^[A-Z0-9\-]{8,20}$/.test(cleanNum)) {
+      return sendError(res, "Invalid Driver's License number. Must be 8-20 alphanumeric characters.", 'INVALID_LICENSE_FORMAT', 400);
+    }
+    if (cleanType === 'voters_card' && !/^[A-Z0-9\-\s]{10,24}$/.test(cleanNum)) {
+      return sendError(res, "Invalid Voter's Card VIN. Must be 10-24 alphanumeric characters.", 'INVALID_VIN_FORMAT', 400);
+    }
+    if (cleanType === 'passport' && !/^[A-Z0-9]{7,15}$/.test(cleanNum)) {
+      return sendError(res, 'Invalid International Passport number. Must be 7-15 alphanumeric characters.', 'INVALID_PASSPORT_FORMAT', 400);
+    }
+
     let documentUrl = null;
     let documentHash = null;
 
