@@ -1,8 +1,11 @@
 /**
  * Telegram Webhook & Mock Controller
+ * Enforces X-Telegram-Bot-Api-Secret-Token verification in production and blocks mock endpoints in production.
  */
+import crypto from 'crypto';
 import { TelegramEngine } from '../services/telegramEngine.js';
 import telegramClient from '../services/telegramClient.js';
+import SecurityAuditService from '../../../services/securityAuditService.js';
 import { sendSuccess, sendError } from '../../../utils/response.js';
 
 export class TelegramWebhookController {
@@ -10,6 +13,32 @@ export class TelegramWebhookController {
    * POST /api/v1/integrations/telegram/webhook
    */
   static async handleWebhook(req, res) {
+    const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+
+    // Fail closed in production (or whenever TELEGRAM_WEBHOOK_SECRET is configured)
+    if (process.env.NODE_ENV === 'production' || expectedSecret) {
+      if (!expectedSecret) {
+        SecurityAuditService.logFromReq(req, {
+          eventType: 'webhook.signature_rejected',
+          severity: 'warning',
+          details: { channel: 'telegram', reason: 'secret_not_configured' }
+        });
+        return sendError(res, 'Telegram webhook secret is not configured.', 'WEBHOOK_NOT_CONFIGURED', 503);
+      }
+
+      const provided = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+      const a = Buffer.from(provided, 'utf8');
+      const b = Buffer.from(expectedSecret, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        SecurityAuditService.logFromReq(req, {
+          eventType: 'webhook.signature_rejected',
+          severity: 'warning',
+          details: { channel: 'telegram', reason: 'invalid_secret_token' }
+        });
+        return res.sendStatus(401);
+      }
+    }
+
     res.status(200).json({ ok: true });
     try {
       if (req.body && (req.body.message || req.body.callback_query)) {
@@ -21,10 +50,13 @@ export class TelegramWebhookController {
   }
 
   /**
-   * POST /api/v1/integrations/telegram/mock-incoming
-   * Simulates incoming Telegram messages or button callbacks for local testing
+   * POST /api/v1/integrations/telegram/mock-incoming (disabled in production)
    */
   static async handleMockIncoming(req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock Telegram endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
+
     try {
       const { chatId = '11112222', text, callback_data, photo, document, from = {} } = req.body;
 
@@ -71,18 +103,24 @@ export class TelegramWebhookController {
   }
 
   /**
-   * GET /api/v1/integrations/telegram/mock-history
+   * GET /api/v1/integrations/telegram/mock-history (disabled in production)
    */
   static getMockHistory(req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock Telegram endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     const { chatId } = req.query;
     const history = chatId ? telegramClient.getMockMessagesFor(chatId) : telegramClient.getAllMockMessages();
     return sendSuccess(res, { count: history.length, messages: history });
   }
 
   /**
-   * POST /api/v1/integrations/telegram/mock-clear
+   * POST /api/v1/integrations/telegram/mock-clear (disabled in production)
    */
-  static clearMockHistory(req, res) {
+  static clearMockHistory(_req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock Telegram endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     telegramClient.clearMockHistory();
     return sendSuccess(res, { cleared: true });
   }

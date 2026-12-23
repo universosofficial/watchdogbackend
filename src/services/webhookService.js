@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import dns from 'dns';
+import net from 'net';
 import pool, { getConnection } from '../config/db.js';
 import { AppError } from '../utils/response.js';
 
@@ -20,73 +22,130 @@ export const SUPPORTED_WEBHOOK_EVENTS = [
 ];
 
 /**
- * SSRF Protection Validator
- * Blocks loopback, link-local, and RFC1918 private IP blocks
+ * Checks whether a resolved IPv4 or IPv6 address belongs to a private, loopback,
+ * link-local, metadata, CGNAT, or reserved non-public range.
+ */
+function isPrivateOrReservedIp(ip) {
+  if (!ip) return true;
+  const cleaned = String(ip).toLowerCase().replace(/^\[|\]$/g, '');
+
+  // Unwrap IPv4-mapped IPv6 addresses in BOTH dotted (::ffff:127.0.0.1) and WHATWG hex (::ffff:7f00:1) forms
+  if (cleaned.startsWith('::ffff:')) {
+    const mapped = cleaned.slice(7);
+    if (net.isIPv4(mapped)) return isPrivateOrReservedIp(mapped);
+    const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateOrReservedIp(ipv4);
+    }
+    return true;
+  }
+
+  if (net.isIPv4(cleaned)) {
+    const [o1, o2] = cleaned.split('.').map(Number);
+    if (o1 === 0) return true;                          // 0.0.0.0/8
+    if (o1 === 10) return true;                         // 10.0.0.0/8 (RFC1918)
+    if (o1 === 100 && o2 >= 64 && o2 <= 127) return true; // 100.64.0.0/10 (CGNAT / Railway internal)
+    if (o1 === 127) return true;                        // 127.0.0.0/8 (Loopback)
+    if (o1 === 169 && o2 === 254) return true;          // 169.254.0.0/16 (Cloud Metadata / Link-local)
+    if (o1 === 172 && o2 >= 16 && o2 <= 31) return true; // 172.16.0.0/12 (RFC1918)
+    if (o1 === 192 && o2 === 168) return true;          // 192.168.0.0/16 (RFC1918)
+    if (o1 >= 224) return true;                         // Multicast / Reserved
+    return false;
+  }
+
+  if (net.isIPv6(cleaned)) {
+    if (cleaned === '::' || cleaned === '::1') return true;
+    if (cleaned.startsWith('fc') || cleaned.startsWith('fd')) return true; // fc00::/7 Unique Local (ULA / Railway private)
+    if (cleaned.startsWith('fe8') || cleaned.startsWith('fe9') || cleaned.startsWith('fea') || cleaned.startsWith('feb')) return true; // fe80::/10 Link-local
+    if (cleaned.startsWith('ff')) return true;        // Multicast
+    if (cleaned.startsWith('64:ff9b:')) return true;  // NAT64 well-known prefix
+    if (cleaned.startsWith('2002:')) return true;     // 6to4
+    if (cleaned.startsWith('100::')) return true;     // Discard-Only
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Synchronous SSRF Protection Validator
+ * Blocks non-HTTP(S), HTTP in production, loopback, internal DNS suffixes, and private/metadata IPs
  */
 export function isSsrfSafeUrl(urlStr) {
   let parsed;
   try {
     parsed = new URL(urlStr);
-  } catch (err) {
+  } catch {
     return { safe: false, reason: 'Malformed URL' };
   }
 
-  // Enforce http/https protocols
   if (!['http:', 'https:'].includes(parsed.protocol)) {
-    return { safe: false, reason: `Unsupported protocol '${parsed.protocol}'. Must be http or https.` };
+    return { safe: false, reason: `Unsupported protocol '${parsed.protocol}'. Must be https.` };
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-
-  // Block localhost and IPv6 loopback
-  if (hostname === 'localhost' || hostname === '::1' || hostname === '[::1]') {
-    return { safe: false, reason: 'Loopback hostname is forbidden by SSRF protection policy.' };
+  if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+    return { safe: false, reason: 'Production webhooks must use HTTPS.' };
   }
 
-  // Check IPv4 addresses
-  const ipv4Match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const octets = ipv4Match.slice(1, 5).map(Number);
-    for (const oct of octets) {
-      if (oct < 0 || oct > 255) {
-        return { safe: false, reason: 'Invalid IP address format' };
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.arpa') ||
+    hostname === 'metadata.google.internal'
+  ) {
+    return { safe: false, reason: 'Internal or loopback hostname is forbidden by SSRF protection policy.' };
+  }
+
+  if (net.isIP(hostname) && isPrivateOrReservedIp(hostname)) {
+    return { safe: false, reason: 'Private, loopback, or metadata IP address is strictly blocked by SSRF policy.' };
+  }
+
+  return { safe: true, hostname };
+}
+
+/**
+ * Full Async SSRF + DNS Rebinding Protection Validator
+ * Resolves DNS records and ensures EVERY returned IP address is strictly public.
+ */
+export async function assertSsrfSafeWithDns(urlStr) {
+  const staticCheck = isSsrfSafeUrl(urlStr);
+  if (!staticCheck.safe) {
+    return staticCheck;
+  }
+
+  const { hostname } = staticCheck;
+  if (net.isIP(hostname)) {
+    return { safe: true };
+  }
+
+  try {
+    const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+    if (!records || records.length === 0) {
+      return { safe: false, reason: 'Webhook hostname could not be resolved.' };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return { safe: false, reason: `Webhook hostname resolved to restricted internal address (${rec.address}).` };
       }
     }
-
-    const [o1, o2] = octets;
-
-    // 127.0.0.0/8 (Loopback)
-    if (o1 === 127) {
-      return { safe: false, reason: '127.0.0.0/8 loopback is forbidden by SSRF protection policy.' };
-    }
-
-    // 0.0.0.0/8 (Current network)
-    if (o1 === 0) {
-      return { safe: false, reason: '0.0.0.0/8 is forbidden by SSRF protection policy.' };
-    }
-
-    // 10.0.0.0/8 (Private class A)
-    if (o1 === 10) {
-      return { safe: false, reason: '10.0.0.0/8 private network is forbidden by SSRF protection policy.' };
-    }
-
-    // 172.16.0.0/12 (Private class B: 172.16 - 172.31)
-    if (o1 === 172 && o2 >= 16 && o2 <= 31) {
-      return { safe: false, reason: '172.16.0.0/12 private network is forbidden by SSRF protection policy.' };
-    }
-
-    // 192.168.0.0/16 (Private class C)
-    if (o1 === 192 && o2 === 168) {
-      return { safe: false, reason: '192.168.0.0/16 private network is forbidden by SSRF protection policy.' };
-    }
-
-    // 169.254.0.0/16 (Link-local & Cloud Metadata)
-    if (o1 === 169 && o2 === 254) {
-      return { safe: false, reason: '169.254.0.0/16 link-local metadata address is strictly blocked.' };
-    }
+    return { safe: true };
+  } catch {
+    return { safe: false, reason: 'Webhook hostname DNS lookup failed.' };
   }
+}
 
-  return { safe: true };
+function maskWebhookSecret(secret) {
+  if (!secret || typeof secret !== 'string') return null;
+  if (secret.length <= 12) return 'whsec_****';
+  return `${secret.slice(0, 10)}...${secret.slice(-4)}`;
 }
 
 /**
@@ -144,7 +203,7 @@ export class WebhookService {
       throw new AppError('Webhook URL is required', 400, 'MISSING_URL');
     }
 
-    const ssrfCheck = isSsrfSafeUrl(url.trim());
+    const ssrfCheck = await assertSsrfSafeWithDns(url.trim());
     if (!ssrfCheck.safe) {
       throw new AppError(`SSRF Protection Block: ${ssrfCheck.reason}`, 400, 'SSRF_BLOCKED');
     }
@@ -188,6 +247,7 @@ export class WebhookService {
 
     return rows.map(r => ({
       ...r,
+      secret_key: maskWebhookSecret(r.secret_key),
       events_json: typeof r.events_json === 'string' ? JSON.parse(r.events_json) : r.events_json
     }));
   }
@@ -282,8 +342,8 @@ export class WebhookService {
         data: payload
       });
 
-      // SSRF check
-      const ssrfCheck = isSsrfSafeUrl(ep.url);
+      // Full SSRF + DNS Rebinding check immediately prior to outbound dispatch
+      const ssrfCheck = await assertSsrfSafeWithDns(ep.url);
       if (!ssrfCheck.safe) {
         await pool.query(
           `INSERT INTO webhook_deliveries (
@@ -302,6 +362,7 @@ export class WebhookService {
 
         const response = await fetch(ep.url, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             'Content-Type': 'application/json',
             'X-Watchdog-Event': eventType,
@@ -372,6 +433,11 @@ export class WebhookService {
     }
 
     const endpoint = rows[0];
+    const ssrfCheck = await assertSsrfSafeWithDns(endpoint.url);
+    if (!ssrfCheck.safe) {
+      throw new AppError(`SSRF Protection Block: ${ssrfCheck.reason}`, 400, 'SSRF_BLOCKED');
+    }
+
     const testPayload = {
       event: 'test.ping',
       reference_no: 'DW-PING-TEST',
@@ -396,6 +462,7 @@ export class WebhookService {
 
       const response = await fetch(endpoint.url, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'X-Watchdog-Event': 'test.ping',

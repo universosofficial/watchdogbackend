@@ -7,6 +7,7 @@ import { setAuthCookie, clearAuthCookie, AUTH_COOKIE_NAME } from '../utils/cooki
 import SmsService from '../services/integrations/smsService.js';
 import TrustRadarService from '../services/trustRadarService.js';
 import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
+import SecurityAuditService from '../services/securityAuditService.js';
 import { storageService } from '../services/storageService.js';
 import { assertValidFileSignature } from '../utils/fileSecurity.js';
 
@@ -338,7 +339,13 @@ export async function loginPhone(req, res) {
     );
 
     if (users.length === 0) {
-      return sendError(res, 'No account found with this phone number', 'INVALID_CREDENTIALS', 401);
+      SecurityAuditService.logFromReq(req, {
+        eventType: 'auth.login_failed',
+        severity: 'warning',
+        actorUserId: null,
+        details: { reason: 'unknown_phone', phone_suffix: normalizedPhone.slice(-4) }
+      });
+      return sendError(res, 'Invalid phone number or password.', 'INVALID_CREDENTIALS', 401);
     }
 
     const user = users[0];
@@ -349,7 +356,13 @@ export async function loginPhone(req, res) {
 
     const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
-      return sendError(res, 'Incorrect password. Please try again.', 'INVALID_CREDENTIALS', 401);
+      SecurityAuditService.logFromReq(req, {
+        eventType: 'auth.login_failed',
+        severity: 'warning',
+        actorUserId: user.id,
+        details: { reason: 'invalid_password', phone_suffix: normalizedPhone.slice(-4) }
+      });
+      return sendError(res, 'Invalid phone number or password.', 'INVALID_CREDENTIALS', 401);
     }
 
     // Retrieve user's business memberships
@@ -1241,6 +1254,12 @@ export async function changePassword(req, res) {
     });
     setAuthCookie(res, freshToken);
 
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'auth.password_changed',
+      severity: 'info',
+      details: { token_version: nextTv }
+    });
+
     return sendSuccess(res, {
       message: 'Password updated successfully. All other active sessions have been signed out.',
       token: freshToken
@@ -1371,6 +1390,12 @@ export async function deleteAccount(req, res) {
       ipAddress: req.ip || null
     });
 
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'auth.account_erased',
+      severity: 'warning',
+      details: { cloud_files_deleted: cloudFilesDeleted, businesses_scrubbed: ownedBusinesses.length }
+    });
+
     clearAuthCookie(res);
     return sendSuccess(res, {
       cloud_files_deleted: cloudFilesDeleted,
@@ -1414,6 +1439,11 @@ export async function withdrawUserConsent(req, res) {
       consentType: String(consent_type).trim(),
       ipAddress: req.ip || null,
       userAgent: req.headers['user-agent'] || null
+    });
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'auth.consent_withdrawn',
+      severity: 'info',
+      details: { consent_type: String(consent_type).trim(), deleted_files: result.deleted_files }
     });
     return sendSuccess(res, result, 200);
   } catch (err) {

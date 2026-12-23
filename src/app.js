@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -29,18 +30,41 @@ const app = express();
 // Trust reverse proxy (e.g. Nginx, Cloudflare, AWS ALB) for correct client IP detection
 app.set('trust proxy', 1);
 
-// Security Headers
+const isProd = process.env.NODE_ENV === 'production';
+
+// Security Headers (Strict API CSP in production; relaxed in dev for Swagger UI)
 app.use(
   helmet({
-    contentSecurityPolicy: false, // Relaxed for Swagger UI docs asset rendering
+    contentSecurityPolicy: isProd
+      ? {
+          directives: {
+            defaultSrc: ["'none'"],
+            frameAncestors: ["'none'"],
+            baseUri: ["'none'"],
+            formAction: ["'none'"]
+          }
+        }
+      : false,
     crossOriginEmbedderPolicy: false,
-    crossOriginResourcePolicy: { policy: 'cross-origin' }, // Allow frontend (localhost:4200 / Vercel) to render streamed evidence photos & receipts
-    frameguard: { action: 'sameorigin' },
-    hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
+    crossOriginResourcePolicy: { policy: 'cross-origin' }, // Allow frontend (localhost / Vercel) to render streamed evidence photos & receipts
+    frameguard: { action: 'deny' },
+    hsts: { maxAge: 63072000, includeSubDomains: true, preload: true },
     noSniff: true,
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' }
   })
 );
+
+// Request Correlation ID & Permissions-Policy
+app.use((req, res, next) => {
+  const incomingId = req.headers['x-request-id'];
+  const requestId = (typeof incomingId === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(incomingId))
+    ? incomingId
+    : crypto.randomUUID();
+  req.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  next();
+});
 
 // Cross-Origin Resource Sharing (Strict Whitelisting in Production)
 const configuredOrigins = (process.env.CORS_ORIGIN || '')
@@ -48,7 +72,6 @@ const configuredOrigins = (process.env.CORS_ORIGIN || '')
   .map(o => o.trim())
   .filter(Boolean);
 
-const isProd = process.env.NODE_ENV === 'production';
 const allowedOrigins = new Set([
   ...configuredOrigins,
   'https://watchdogfrontend.vercel.app',
@@ -129,7 +152,7 @@ app.get(['/api/health', '/api/v1/health'], async (req, res) => {
       service: 'digital-watchdog-api',
       status: 'degraded',
       database: dbStatus,
-      error: err.message,
+      ...(isProd ? {} : { error: err.message }),
       timestamp: new Date().toISOString()
     });
   }

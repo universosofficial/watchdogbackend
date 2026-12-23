@@ -1,5 +1,6 @@
 import ApiKeyService from '../services/apiKeyService.js';
 import WebhookService from '../services/webhookService.js';
+import SecurityAuditService from '../services/securityAuditService.js';
 import { sendSuccess, sendError } from '../utils/response.js';
 
 /**
@@ -29,6 +30,12 @@ export async function createApiKey(req, res, next) {
       scopes
     });
 
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'developer.api_key_created',
+      severity: 'info',
+      details: { key_id: result.id, key_prefix: result.key_prefix, environment: result.environment }
+    });
+
     return sendSuccess(res, result, 201);
   } catch (error) {
     next(error);
@@ -42,6 +49,11 @@ export async function revokeApiKey(req, res, next) {
   try {
     const { keyId } = req.params;
     const result = await ApiKeyService.revokeApiKey(keyId, req.businessId);
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'developer.api_key_revoked',
+      severity: 'info',
+      details: { key_id: keyId }
+    });
     return sendSuccess(res, result);
   } catch (error) {
     next(error);

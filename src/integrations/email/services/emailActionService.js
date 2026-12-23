@@ -3,8 +3,9 @@
  * Creates and verifies tamper-proof cryptographic action tokens for 1-click email buttons
  */
 import crypto from 'crypto';
+import { getDerivedSigningKey } from '../../../utils/jwt.js';
 
-const ACTION_SECRET = process.env.JWT_SECRET || 'digital_watchdog_email_action_secret_key_2026';
+const ACTION_SECRET = getDerivedSigningKey('dw-email-action-v1', process.env.EMAIL_ACTION_SECRET);
 
 export class EmailActionService {
   /**
@@ -28,20 +29,26 @@ export class EmailActionService {
   }
 
   /**
-   * Verify token integrity and expiration
+   * Verify token integrity and expiration using constant-time comparison
    */
   static verifyActionToken(token) {
     if (!token || typeof token !== 'string' || !token.includes('.')) {
       throw new Error('Invalid token format');
     }
 
-    const [dataB64, signature] = token.split('.');
+    const parts = token.split('.');
+    if (parts.length !== 2) {
+      throw new Error('Invalid token format');
+    }
+    const [dataB64, signature] = parts;
     const expectedSig = crypto
       .createHmac('sha256', ACTION_SECRET)
       .update(dataB64)
       .digest('base64url');
 
-    if (signature !== expectedSig) {
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       throw new Error('Cryptographic signature mismatch or token tampered');
     }
 

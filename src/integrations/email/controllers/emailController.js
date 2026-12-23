@@ -1,17 +1,32 @@
 /**
  * Email Integration Controller
- * Handles 1-click email action confirmations, inbound webhooks, and mock mailbox testing
+ * Handles 1-click email action confirmations, authenticated inbound webhooks, and dev-only mock mailbox testing
  */
+import crypto from 'crypto';
 import EmailActionService from '../services/emailActionService.js';
 import emailClient from '../services/emailClient.js';
 import { DealService } from '../../../services/dealService.js';
 import { PaymentService } from '../../../services/paymentService.js';
+import SecurityAuditService from '../../../services/securityAuditService.js';
 import { sendSuccess, sendError } from '../../../utils/response.js';
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getWorkspaceBaseUrl() {
+  return (process.env.FRONTEND_URL || 'https://www.univaswatchdog.com').replace(/\/+$/, '');
+}
 
 export class EmailController {
   /**
    * GET /api/v1/integrations/email/actions/accept
-   * 1-Click Agreement Acceptance via Magic Token Link
+   * 1-Click Agreement Acceptance via Signed Action Token Link
    */
   static async handleAcceptDeal(req, res) {
     const { token } = req.query;
@@ -31,24 +46,24 @@ export class EmailController {
       });
 
       const message = acceptResult.deal_status === 'active'
-        ? 'Contract is now ACTIVE! Both parties have signed and escrow protections are locked.'
-        : 'Your signature has been registered. Waiting for your counterparty to sign.';
+        ? 'Agreement is now ACTIVE. Both parties have signed and your SHA-256 deal record is locked.'
+        : 'Your acceptance has been recorded. Waiting for your counterparty to confirm.';
 
       return res.status(200).send(EmailController.renderResultPage(
         'Agreement Signed Successfully!',
         message,
         true,
-        `http://localhost:4200/deals/${dealId}`
+        `${getWorkspaceBaseUrl()}/deals/${encodeURIComponent(dealId)}`
       ));
     } catch (err) {
       console.error('[Email Accept Deal Error]', err);
-      return res.status(400).send(EmailController.renderResultPage('Action Failed', err.message, false));
+      return res.status(400).send(EmailController.renderResultPage('Action Failed', err.message || 'Unable to process link.', false));
     }
   }
 
   /**
    * GET /api/v1/integrations/email/actions/confirm-payment
-   * 1-Click Payment Confirmation via Magic Token Link
+   * 1-Click Payment Confirmation via Signed Action Token Link
    */
   static async handleConfirmPayment(req, res) {
     const { token } = req.query;
@@ -70,46 +85,76 @@ export class EmailController {
 
       return res.status(200).send(EmailController.renderResultPage(
         'Payment Receipt Confirmed!',
-        'Funds have been certified on the escrow ledger and next project phase is unlocked.',
+        'Receipt confirmation has been recorded on your deal timeline.',
         true,
-        `http://localhost:4200/deals/${dealId}`
+        `${getWorkspaceBaseUrl()}/deals/${encodeURIComponent(dealId)}`
       ));
     } catch (err) {
       console.error('[Email Confirm Payment Error]', err);
-      return res.status(400).send(EmailController.renderResultPage('Confirmation Failed', err.message, false));
+      return res.status(400).send(EmailController.renderResultPage('Confirmation Failed', err.message || 'Unable to confirm receipt.', false));
     }
   }
 
   /**
    * POST /api/v1/integrations/email/webhook
-   * Inbound parse webhook (SendGrid / Postmark / Mailgun)
+   * Inbound parse webhook (fail-closed secret check in production)
    */
   static async handleInboundWebhook(req, res) {
-    res.status(200).json({ status: 'ok' });
+    const expectedSecret = (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
+    if (process.env.NODE_ENV === 'production' || expectedSecret) {
+      if (!expectedSecret) {
+        SecurityAuditService.logFromReq(req, {
+          eventType: 'webhook.signature_rejected',
+          severity: 'warning',
+          details: { channel: 'email', reason: 'secret_not_configured' }
+        });
+        return sendError(res, 'Inbound email webhook is not configured.', 'WEBHOOK_NOT_CONFIGURED', 503);
+      }
+      const provided = String(req.headers['x-email-webhook-secret'] || '');
+      const a = Buffer.from(provided, 'utf8');
+      const b = Buffer.from(expectedSecret, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        SecurityAuditService.logFromReq(req, {
+          eventType: 'webhook.signature_rejected',
+          severity: 'warning',
+          details: { channel: 'email', reason: 'invalid_secret' }
+        });
+        return sendError(res, 'Invalid email webhook authentication token.', 'UNAUTHORIZED', 401);
+      }
+    }
+    return res.status(200).json({ status: 'ok' });
   }
 
   /**
-   * GET /api/v1/integrations/email/mock-inbox
+   * GET /api/v1/integrations/email/mock-inbox (disabled in production)
    */
   static getMockInbox(req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock email endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     const { to } = req.query;
     const emails = to ? emailClient.getMockEmailsFor(to) : emailClient.getAllMockEmails();
     return sendSuccess(res, { count: emails.length, emails });
   }
 
   /**
-   * POST /api/v1/integrations/email/mock-clear
+   * POST /api/v1/integrations/email/mock-clear (disabled in production)
    */
-  static clearMockInbox(req, res) {
+  static clearMockInbox(_req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock email endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     emailClient.clearMockInbox();
     return sendSuccess(res, { cleared: true });
   }
 
   /**
-   * POST /api/v1/integrations/email/mock-send
-   * Test endpoint to simulate sending an email
+   * POST /api/v1/integrations/email/mock-send (strictly disabled in production — mints dev action tokens)
    */
   static async simulateSend(req, res) {
+    if (process.env.NODE_ENV === 'production') {
+      return sendError(res, 'Mock email endpoints are disabled in production.', 'FORBIDDEN', 403);
+    }
     const { to, subject, html, text, actionType, payload } = req.body;
     let actionUrl = null;
 
@@ -122,7 +167,7 @@ export class EmailController {
     const result = await emailClient.sendEmail({
       to: to || 'procurement@betabuilders.ng',
       subject: subject || 'Test Digital Watchdog Notification',
-      html: html || `<p>Test email body. Action: <a href="${actionUrl}">${actionUrl}</a></p>`,
+      html: html || `<p>Test email body. Action: <a href="${escapeHtml(actionUrl)}">${escapeHtml(actionUrl)}</a></p>`,
       text: text || 'Test email text',
       actionUrl
     });
@@ -131,33 +176,35 @@ export class EmailController {
   }
 
   /**
-   * Clean HTML Result Page for Browser Clicks
+   * Clean HTML Result Page for Browser Clicks (strictly HTML-escaped to prevent Reflected XSS)
    */
-  static renderResultPage(title, message, isSuccess, workspaceUrl = 'http://localhost:4200') {
+  static renderResultPage(title, message, isSuccess, workspaceUrl = getWorkspaceBaseUrl()) {
     const badgeColor = isSuccess ? '#059669' : '#DC2626';
-    const icon = isSuccess ? '✓' : '⚠️';
+    const icon = isSuccess ? '&#10003;' : '&#9888;';
+    const safeTitle = escapeHtml(title);
+    const safeMessage = escapeHtml(message);
+    const safeUrl = /^https?:\/\//i.test(String(workspaceUrl || '')) ? escapeHtml(workspaceUrl) : escapeHtml(getWorkspaceBaseUrl());
 
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>${title} - Digital Watchdog</title>
+  <title>${safeTitle} - Digital Watchdog</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #F8FAFC; color: #0F172A; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1rem; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #EFEFEF; color: #0F172A; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1rem; }
     .card { background: #FFFFFF; max-width: 480px; width: 100%; border-radius: 16px; border: 1px solid #E2E8F0; padding: 2.5rem 2rem; text-align: center; box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.08); }
     .icon { width: 64px; height: 64px; border-radius: 50%; background: ${isSuccess ? '#ECFDF5' : '#FEF2F2'}; color: ${badgeColor}; font-size: 28px; font-weight: bold; display: flex; align-items: center; justify-content: center; margin: 0 auto 1.25rem; }
     h1 { font-size: 22px; font-weight: 800; margin: 0 0 0.5rem; color: #0F172A; }
     p { font-size: 15px; color: #475569; line-height: 1.5; margin: 0 0 1.75rem; }
-    .btn { display: inline-block; background: #2563EB; color: #FFFFFF; font-size: 14px; font-weight: 600; text-decoration: none; padding: 12px 28px; border-radius: 8px; box-shadow: 0 2px 4px rgba(37, 99, 235, 0.2); }
-    .btn:hover { background: #1D4ED8; }
+    .btn { display: inline-block; background: #5B31A1; color: #FFFFFF; font-size: 14px; font-weight: 600; text-decoration: none; padding: 12px 28px; border-radius: 10px; }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="icon">${icon}</div>
-    <h1>${title}</h1>
-    <p>${message}</p>
-    <a href="${workspaceUrl}" class="btn">Open Deal Workspace &rarr;</a>
+    <h1>${safeTitle}</h1>
+    <p>${safeMessage}</p>
+    <a href="${safeUrl}" class="btn">Open Deal Workspace &rarr;</a>
   </div>
 </body>
 </html>`;

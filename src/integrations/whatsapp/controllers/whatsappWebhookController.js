@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import { parseIncomingWebhook } from '../services/messageParser.js';
 import { ConversationEngine } from '../services/conversationEngine.js';
 import whatsappClient from '../services/whatsappClient.js';
+import SecurityAuditService from '../../../services/securityAuditService.js';
 import { sendSuccess, sendError } from '../../../utils/response.js';
 
 export class WhatsappWebhookController {
@@ -27,11 +28,20 @@ export class WhatsappWebhookController {
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
 
-    const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN || 'digital_watchdog_meta_verify_token_2026';
+    const expectedToken = (process.env.WHATSAPP_VERIFY_TOKEN || (process.env.NODE_ENV === 'production' ? '' : 'digital_watchdog_meta_verify_token_2026')).trim();
 
-    if (mode === 'subscribe' && token === expectedToken) {
-      console.log('✅ [WhatsApp Webhook] Verification handshake successful');
-      return res.status(200).send(challenge);
+    if (!expectedToken) {
+      console.warn('❌ [WhatsApp Webhook] WHATSAPP_VERIFY_TOKEN is not configured in production');
+      return res.sendStatus(503);
+    }
+
+    if (mode === 'subscribe' && typeof token === 'string') {
+      const a = Buffer.from(token, 'utf8');
+      const b = Buffer.from(expectedToken, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        console.log('✅ [WhatsApp Webhook] Verification handshake successful');
+        return res.status(200).send(challenge);
+      }
     }
 
     console.warn('❌ [WhatsApp Webhook] Handshake verification failed: Token mismatch or invalid mode');
@@ -39,11 +49,17 @@ export class WhatsappWebhookController {
   }
 
   /**
-   * Verifies Meta X-Hub-Signature-256 header when WHATSAPP_APP_SECRET is configured
+   * Verifies Meta X-Hub-Signature-256 header.
+   * Fails closed in production if WHATSAPP_APP_SECRET is unset or signature does not match.
    */
   static isSignatureValid(req) {
     const appSecret = (process.env.WHATSAPP_APP_SECRET || '').trim();
-    if (!appSecret) return true; // Optional until user configures Meta App Secret
+    if (!appSecret) {
+      if (process.env.NODE_ENV === 'production') {
+        return false; // Fail closed in production: never ingest unverified Meta webhooks
+      }
+      return true;
+    }
 
     const headerSig = req.headers['x-hub-signature-256'];
     if (!headerSig || !headerSig.startsWith('sha256=') || !req.rawBody) {
@@ -59,11 +75,16 @@ export class WhatsappWebhookController {
   /**
    * POST /api/v1/integrations/whatsapp/webhook
    * Ingests Meta notifications (messages, buttons, media)
-   * Verifies signature (if WHATSAPP_APP_SECRET is set), responds HTTP 200 immediately, then processes asynchronously
+   * Verifies HMAC-SHA256 signature (fail-closed in production), responds HTTP 200 immediately, then processes asynchronously
    */
   static async handleIncomingWebhook(req, res) {
     if (!WhatsappWebhookController.isSignatureValid(req)) {
-      console.warn('❌ [WhatsApp Webhook] Rejected request with invalid X-Hub-Signature-256');
+      console.warn('❌ [WhatsApp Webhook] Rejected request with invalid or unconfigured X-Hub-Signature-256');
+      SecurityAuditService.logFromReq(req, {
+        eventType: 'webhook.signature_rejected',
+        severity: 'warning',
+        details: { channel: 'whatsapp', reason: process.env.WHATSAPP_APP_SECRET ? 'invalid_hmac' : 'secret_not_configured' }
+      });
       return res.sendStatus(401);
     }
 
