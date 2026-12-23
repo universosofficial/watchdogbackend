@@ -59,7 +59,7 @@ export async function authenticate(req, res, next) {
 
     // Verify user exists, is active, and token version matches (immediate revocation support)
     const [users] = await pool.query(
-      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier, is_active, token_version FROM users WHERE id = ?',
+      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier, is_active, token_version, is_platform_admin FROM users WHERE id = ?',
       [decoded.userId]
     );
 
@@ -110,6 +110,49 @@ export function requireBusiness(req, res, next) {
     );
   }
   next();
+}
+
+/**
+ * Evaluates whether a user record holds platform KYC / compliance admin privileges
+ * via database flag (users.is_platform_admin) OR Railway env allowlists (KYC_ADMIN_PHONES / KYC_ADMIN_EMAILS).
+ */
+export function isUserPlatformAdmin(user) {
+  if (!user) return false;
+  if (user.is_platform_admin === 1 || user.is_platform_admin === true) return true;
+
+  const normalizePhone = (p) => String(p || '').replace(/[\s\-\(\)]/g, '').trim();
+  const adminPhones = (process.env.KYC_ADMIN_PHONES || '')
+    .split(',')
+    .map(normalizePhone)
+    .filter(Boolean);
+  if (user.phone && adminPhones.includes(normalizePhone(user.phone))) {
+    return true;
+  }
+
+  const adminEmails = (process.env.KYC_ADMIN_EMAILS || '')
+    .split(',')
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean);
+  if (user.email && adminEmails.includes(String(user.email).trim().toLowerCase())) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Platform KYC Compliance Admin middleware (used for /api/v1/verification/admin/*)
+ */
+export function requirePlatformAdmin(req, res, next) {
+  if (!req.user || !isUserPlatformAdmin(req.user)) {
+    return sendError(
+      res,
+      'Access denied. Platform compliance administrator privileges are required.',
+      'ADMIN_ACCESS_REQUIRED',
+      403
+    );
+  }
+  return next();
 }
 
 /**

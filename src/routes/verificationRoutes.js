@@ -7,9 +7,12 @@ import {
   anchorBankAccount,
   verifyBiometricLiveness,
   authorizeBiometricStepUp,
-  uploadGovernmentId
+  uploadGovernmentId,
+  listAdminKycQueue,
+  streamAdminKycDocument,
+  reviewAdminKycDecision
 } from '../controllers/verificationController.js';
-import { authenticate, requireBusiness } from '../middleware/auth.js';
+import { authenticate, requireBusiness, requirePlatformAdmin } from '../middleware/auth.js';
 import { biometricRateLimiter } from '../middleware/rateLimiter.js';
 import { idempotency } from '../middleware/idempotency.js';
 import { evidenceUpload } from '../middleware/upload.js';
@@ -47,5 +50,10 @@ router.post('/dojah/liveness', biometricRateLimiter, idempotency(), verifyBiomet
 
 // Verification Form 3: High-Value Deal Biometric Step-Up Authorization (1:1 Face Match)
 router.post('/biometric/step-up', biometricRateLimiter, idempotency(), authorizeBiometricStepUp);
+
+// Platform Admin KYC Review Queue (0-Cost Manual Compliance Review)
+router.get('/admin/kyc-queue', requirePlatformAdmin, listAdminKycQueue);
+router.get('/admin/kyc/:userId/document', requirePlatformAdmin, streamAdminKycDocument);
+router.post('/admin/kyc/:userId/decision', requirePlatformAdmin, reviewAdminKycDecision);
 
 export default router;

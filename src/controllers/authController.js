@@ -8,6 +8,7 @@ import SmsService from '../services/integrations/smsService.js';
 import TrustRadarService from '../services/trustRadarService.js';
 import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
 import SecurityAuditService from '../services/securityAuditService.js';
+import { isUserPlatformAdmin } from '../middleware/auth.js';
 import { storageService } from '../services/storageService.js';
 import { assertValidFileSignature } from '../utils/fileSecurity.js';
 
@@ -391,9 +392,9 @@ export async function loginPhone(req, res) {
     const [users] = await pool.query(
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at,
-              id_type, id_number, id_status, id_verified_at,
+              id_type, id_number, id_status, id_verified_at, id_review_notes,
               nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
-              country_code, default_currency, active_persona, is_id_verified 
+              is_platform_admin, country_code, default_currency, active_persona, is_id_verified 
        FROM users WHERE phone = ?`,
       [normalizedPhone]
     );
@@ -528,6 +529,8 @@ export async function loginPhone(req, res) {
         id_type: user.id_type || defaultBusiness?.id_type || null,
         id_status: isIdVerified ? 'verified' : (user.id_status || defaultBusiness?.id_status || 'unverified'),
         id_verified_at: user.id_verified_at || defaultBusiness?.id_verified_at || null,
+        id_review_notes: user.id_review_notes || null,
+        is_platform_admin: isUserPlatformAdmin(user),
         kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
       business: defaultBusiness,
@@ -867,8 +870,8 @@ export async function getCurrentUser(req, res) {
       `SELECT id, email, full_name, avatar_url, account_type, phone, country_code, default_currency, 
               active_persona, is_id_verified, phone_verified_at, 
               is_biometric_verified, biometric_confidence, biometric_verified_at,
-              id_type, id_number, id_status, id_verified_at,
-              nin_hash, kyc_tier, created_at 
+              id_type, id_number, id_status, id_verified_at, id_review_notes,
+              nin_hash, kyc_tier, is_platform_admin, created_at 
        FROM users WHERE id = ?`,
       [userId]
     );
@@ -941,6 +944,8 @@ export async function getCurrentUser(req, res) {
         id_type: user.id_type || activeBusiness?.id_type || null,
         id_status: isIdVerified ? 'verified' : (user.id_status || activeBusiness?.id_status || 'unverified'),
         id_verified_at: user.id_verified_at || activeBusiness?.id_verified_at || null,
+        id_review_notes: user.id_review_notes || null,
+        is_platform_admin: isUserPlatformAdmin(user),
         kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
       active_business_id: activeBusiness?.id || null,
@@ -1465,6 +1470,9 @@ export async function deleteAccount(req, res) {
            id_document_url = NULL,
            id_status = 'unverified',
            id_verified_at = NULL,
+           id_review_notes = NULL,
+           id_number_hash = NULL,
+           verification_method = NULL,
            is_id_verified = 0,
            nin_hash = NULL,
            is_biometric_verified = 0,

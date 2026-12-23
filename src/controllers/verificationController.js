@@ -5,14 +5,14 @@ import TrustRadarService from '../services/trustRadarService.js';
 import NubanService from '../services/nubanService.js';
 import storageService from '../services/storageService.js';
 import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
-import { assertValidFileSignature } from '../utils/fileSecurity.js';
+import SecurityAuditService from '../services/securityAuditService.js';
+import { assertValidFileSignature, detectMagicMime } from '../utils/fileSecurity.js';
 import crypto from 'crypto';
 import { sendSuccess, sendError } from '../utils/response.js';
 
 /**
  * GET /api/v1/verification/status
  * Returns current verification level, transaction limits, and dual-anchor status
- * (Biometric Face Liveness + NUBAN Bank Settlement Anchor)
  */
 export async function getVerificationStatus(req, res, next) {
   try {
@@ -37,7 +37,11 @@ export async function getVerificationStatus(req, res, next) {
 export async function getSupportedBanks(req, res, next) {
   try {
     const banks = await NubanService.getSupportedBanks();
-    return sendSuccess(res, { count: banks.length, banks });
+    return sendSuccess(res, {
+      count: banks.length,
+      nuban_live_enabled: NubanService.isLiveConfigured() || process.env.NODE_ENV !== 'production',
+      banks
+    });
   } catch (error) {
     next(error);
   }
@@ -45,7 +49,7 @@ export async function getSupportedBanks(req, res, next) {
 
 /**
  * POST /api/v1/verification/bank/resolve
- * Previews account resolution against Central Bank / NIBSS directory without saving
+ * Previews account resolution against Central Bank / NIBSS directory (via Paystack) without saving
  */
 export async function resolveBankAccount(req, res, next) {
   try {
@@ -85,6 +89,12 @@ export async function anchorBankAccount(req, res, next) {
       accountNumber: targetAccount,
       bankCode: targetBankCode,
       bankName: targetBankName
+    });
+
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'verification.bank_anchored',
+      severity: 'info',
+      details: { bank_code: targetBankCode, bank_name: result.bank_anchor?.bank_name, match_score: result.bank_anchor?.match_score }
     });
 
     return sendSuccess(res, result);
@@ -223,7 +233,7 @@ export async function getTrustRadar(req, res, next) {
 /**
  * POST /api/v1/verification/government-id
  * Uploads sovereign Government ID (NIN, Driver's License, Voter's Card, Passport)
- * Validates ID format, requires document proof, uploads to Cloudinary/Storage (never raw Base64 in SQL)
+ * Validates ID format, magic bytes, deduplicates ID hashes, stores privately in Cloudinary
  */
 export async function uploadGovernmentId(req, res, next) {
   try {
@@ -264,9 +274,28 @@ export async function uploadGovernmentId(req, res, next) {
       return sendError(res, 'Invalid International Passport number. Must be 7-15 alphanumeric characters.', 'INVALID_PASSPORT_FORMAT', 400);
     }
 
+    // Check duplicate ID BEFORE uploading bytes to cloud storage
+    const idNumberHash = crypto.createHash('sha256').update(`${cleanType}:${cleanNum}`).digest('hex');
+    const [dupUsers] = await pool.query(
+      `SELECT id FROM users
+       WHERE (id_number_hash = ? OR (? = 'nin' AND nin_hash = ?))
+         AND id != ?
+         AND is_active = 1
+         AND id_status IN ('verified', 'pending')
+       LIMIT 1`,
+      [idNumberHash, cleanType, idNumberHash, req.userId]
+    );
+    if (dupUsers.length > 0) {
+      return sendError(
+        res,
+        'This Government ID number is already linked to another active Watchdog account.',
+        'DUPLICATE_GOVERNMENT_ID',
+        409
+      );
+    }
+
     let documentUrl = null;
     let documentHash = null;
-
     const ALLOWED_ID_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
 
     // NDPA PRIVACY SAFEGUARD: Always store Government ID scans in PRIVATE authenticated storage (isPublic = false) — NEVER public URLs!
@@ -277,7 +306,6 @@ export async function uploadGovernmentId(req, res, next) {
       const uploadResult = await storageService.saveFile(req.file, 'kyc_ids', false);
       documentUrl = uploadResult.filePath;
     } else {
-      // 2. Handle Base64 Data URL fallback cleanly by converting to Buffer & saving privately via storageService
       const rawDoc = id_document_url || document_file || null;
       if (rawDoc && typeof rawDoc === 'string' && rawDoc.startsWith('data:')) {
         const match = rawDoc.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/);
@@ -333,6 +361,92 @@ export async function uploadGovernmentId(req, res, next) {
       consentText: 'Explicit opt-in consent for private Government ID verification and masked/hashed record storage (NDPA Section 30)',
       ipAddress: req.ip || null,
       userAgent: req.headers['user-agent'] || null
+    });
+
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/v1/verification/admin/kyc-queue?status=pending|verified|rejected|all
+ * Platform Admin: lists Government ID submissions for manual compliance review
+ */
+export async function listAdminKycQueue(req, res, next) {
+  try {
+    const { status = 'pending', limit = 50 } = req.query;
+    const result = await KycService.listKycReviewQueue({ status, limit });
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/v1/verification/admin/kyc/:userId/document
+ * Platform Admin: securely proxies a user's private Government ID scan for compliance review
+ */
+export async function streamAdminKycDocument(req, res, next) {
+  try {
+    const { userId } = req.params;
+    const [rows] = await pool.query(
+      'SELECT id, id_type, id_document_url FROM users WHERE id = ? AND is_active = 1',
+      [userId]
+    );
+    if (rows.length === 0 || !rows[0].id_document_url) {
+      return sendError(res, 'Government ID document not found for this user.', 'DOCUMENT_NOT_FOUND', 404);
+    }
+
+    const docPath = rows[0].id_document_url;
+    const buffer = await storageService.getFileBuffer(docPath);
+    if (!buffer || buffer.length === 0) {
+      return sendError(res, 'Could not load Government ID document from private storage.', 'DOCUMENT_UNAVAILABLE', 404);
+    }
+
+    const detectedMime = detectMagicMime(buffer) || 'application/octet-stream';
+    const isSafeInline = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(detectedMime);
+    const ext = detectedMime === 'application/pdf' ? 'pdf' : (detectedMime.split('/')[1] || 'bin');
+
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'admin.kyc_document_viewed',
+      severity: 'info',
+      details: { target_user_id: userId, id_type: rows[0].id_type }
+    });
+
+    res.setHeader('Content-Type', detectedMime);
+    res.setHeader('Content-Disposition', `${isSafeInline ? 'inline' : 'attachment'}; filename="kyc_${userId.slice(0, 8)}.${ext}"`);
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    return res.send(buffer);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/verification/admin/kyc/:userId/decision
+ * Platform Admin: approves or rejects a user's submitted Government ID
+ */
+export async function reviewAdminKycDecision(req, res, next) {
+  try {
+    const { userId } = req.params;
+    const { decision, notes } = req.body;
+
+    const result = await KycService.reviewGovernmentId({
+      targetUserId: userId,
+      adminUserId: req.userId,
+      decision,
+      notes
+    });
+
+    SecurityAuditService.logFromReq(req, {
+      eventType: decision === 'approve' ? 'admin.kyc_approved' : 'admin.kyc_rejected',
+      severity: 'info',
+      details: { target_user_id: userId, id_status: result.id_status, notes: result.review_notes }
     });
 
     return sendSuccess(res, result);

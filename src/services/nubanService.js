@@ -39,6 +39,11 @@ let lastBanksFetchTime = 0;
 const BANKS_CACHE_TTL = 1000 * 60 * 60 * 12; // 12 hours
 
 export class NubanService {
+  static isLiveConfigured() {
+    const paystackKey = process.env.PAYSTACK_SECRET_KEY ? process.env.PAYSTACK_SECRET_KEY.trim() : '';
+    return Boolean(paystackKey && !paystackKey.includes('test_dummy') && paystackKey.startsWith('sk_'));
+  }
+
   /**
    * Returns list of supported CBN commercial banks and fintechs.
    * Pulls dynamically from Paystack API if key is present, with fallback to local directory.
@@ -118,12 +123,24 @@ export class NubanService {
       paystackKey.startsWith('sk_')
     );
 
-    const isExplicitTestMock = cleanAccount === '0123456789' || 
-                               cleanAccount === '9999999999' || 
-                               cleanAccount === '0112233445' ||
-                               process.env.USE_MOCK_VERIFICATION === 'true';
+    const isExplicitTestMock =
+      process.env.NODE_ENV !== 'production' && (
+        cleanAccount === '0123456789' ||
+        cleanAccount === '9999999999' ||
+        cleanAccount === '0112233445' ||
+        process.env.USE_MOCK_VERIFICATION === 'true'
+      );
 
-    // 1. Mock Resolver
+    // Fail closed in production when Paystack key is not configured (never return fake auto-matching names!)
+    if (!hasPaystackKey && process.env.NODE_ENV === 'production' && process.env.USE_MOCK_VERIFICATION !== 'true') {
+      throw new AppError(
+        'Instant CBN bank-name lookup is not active yet. Upload your Government ID and our compliance team will review and approve it shortly.',
+        503,
+        'NUBAN_PROVIDER_UNCONFIGURED'
+      );
+    }
+
+    // 1. Mock Resolver (Development / Automated Testing only)
     if (!hasPaystackKey || isExplicitTestMock) {
       if (cleanAccount === '0000000000') {
         throw new AppError('Invalid bank account number or bank code', 400, 'NUBAN_RESOLUTION_FAILED');
@@ -285,11 +302,27 @@ export class NubanService {
            verified_account_name = ?,
            is_bank_verified = TRUE,
            bank_verified_at = NOW(),
+           id_status = CASE WHEN id_status = 'pending' THEN 'verified' ELSE id_status END,
+           id_verified_at = CASE WHEN id_status = 'pending' THEN NOW() ELSE id_verified_at END,
+           verification_status = 'verified',
            business_tier = ?,
            trust_status = ?,
            trust_score = ?
+       WHERE id = ? OR id IN (SELECT business_id FROM business_members WHERE user_id = ?)`,
+      [finalBankName, bankCode, accountNumber, resolvedName, newTier, newTrustStatus, newTrustScore, businessId, userId]
+    );
+
+    // Hybrid Fast-Track: if user already uploaded a pending Government ID, matching CBN NUBAN auto-approves it instantly!
+    await pool.query(
+      `UPDATE users
+       SET is_id_verified = CASE WHEN id_document_url IS NOT NULL THEN TRUE ELSE is_id_verified END,
+           id_status = CASE WHEN id_status = 'pending' THEN 'verified' ELSE id_status END,
+           id_verified_at = CASE WHEN id_status = 'pending' THEN NOW() ELSE id_verified_at END,
+           verification_method = CASE WHEN id_document_url IS NOT NULL THEN 'bank_nuban_plus_id' ELSE 'bank_nuban' END,
+           kyc_tier = CASE WHEN is_biometric_verified = 1 THEN 'tier_3' ELSE 'tier_2' END,
+           updated_at = NOW()
        WHERE id = ?`,
-      [finalBankName, bankCode, accountNumber, resolvedName, newTier, newTrustStatus, newTrustScore, businessId]
+      [userId]
     );
 
     return {

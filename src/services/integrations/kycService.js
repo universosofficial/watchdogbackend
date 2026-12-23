@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import pool from '../../config/db.js';
 import ActivityService from '../activityService.js';
+import NubanService from '../nubanService.js';
+import { AppError } from '../../utils/response.js';
 
 class KycService {
   /**
@@ -406,9 +408,6 @@ class KycService {
       throw err;
     }
 
-    const requireManualReview = process.env.KYC_REQUIRE_MANUAL_REVIEW === 'true';
-    const nextStatus = requireManualReview ? 'pending_review' : 'verified';
-
     // NDPA 2023 DATA MINIMIZATION: Never persist plaintext Government ID / NIN numbers in SQL.
     // Persist ONLY masked display format (e.g. 123*****901) + cryptographic SHA-256 fingerprint.
     const maskedIdNumber = cleanNum.length > 6
@@ -416,29 +415,69 @@ class KycService {
       : `${cleanNum.slice(0, 2)}***${cleanNum.slice(-2)}`;
     const idNumberHash = crypto.createHash('sha256').update(`${cleanType}:${cleanNum}`).digest('hex');
 
-    const logNote = notes || (documentHash
-      ? `Document SHA-256: ${documentHash.slice(0, 16)}... | ID Hash: ${idNumberHash.slice(0, 12)}... (${nextStatus})`
-      : `Government ID uploaded (${nextStatus})`);
+    // Anti-Scam-Farm Deduplication: Prevent the same Government ID from verifying multiple active accounts
+    const [dupUsers] = await pool.query(
+      `SELECT id FROM users
+       WHERE (id_number_hash = ? OR (? = 'nin' AND nin_hash = ?))
+         AND id != ?
+         AND is_active = 1
+         AND id_status IN ('verified', 'pending')
+       LIMIT 1`,
+      [idNumberHash, cleanType, idNumberHash, userId]
+    );
+    if (dupUsers.length > 0) {
+      const err = new Error('This Government ID number is already linked to another active Watchdog account.');
+      err.code = 'DUPLICATE_GOVERNMENT_ID';
+      err.status = 409;
+      throw err;
+    }
 
-    // Check if user already completed biometric liveness so tier upgrades seamlessly to tier_3
+    // Check if user already completed biometric liveness and/or CBN NUBAN bank name verification
     const [existingUserRows] = await pool.query(
       'SELECT is_biometric_verified FROM users WHERE id = ?',
       [userId]
     );
     const hasBio = Boolean(existingUserRows[0]?.is_biometric_verified);
-    const nextTier = requireManualReview ? 'tier_1' : (hasBio ? 'tier_3' : 'tier_2');
+
+    const [bankRows] = await pool.query(
+      `SELECT is_bank_verified FROM businesses
+       WHERE id = ? OR id IN (SELECT business_id FROM business_members WHERE user_id = ?)
+       ORDER BY is_bank_verified DESC LIMIT 1`,
+      [businessId || '', userId]
+    );
+    const hasBankAnchor = Boolean(bankRows[0]?.is_bank_verified);
+
+    // Hybrid 0-Cost Verification Rule:
+    // - If CBN NUBAN Bank Name Anchor already matched -> instant verification ('bank_nuban_plus_id')!
+    // - Else if KYC_REQUIRE_MANUAL_REVIEW=true -> enters Admin Compliance Review Queue ('pending')!
+    // - Else -> stored on file and verified ('id_on_file')
+    const manualReviewEnabled = process.env.KYC_REQUIRE_MANUAL_REVIEW === 'true';
+    const requireManualReview = manualReviewEnabled && !hasBankAnchor;
+    const nextStatus = requireManualReview ? 'pending' : 'verified';
+    const verificationMethod = hasBankAnchor
+      ? 'bank_nuban_plus_id'
+      : (requireManualReview ? 'manual_review' : 'id_on_file');
+
+    const logNote = notes || (documentHash
+      ? `Document SHA-256: ${documentHash.slice(0, 16)}... | ID Hash: ${idNumberHash.slice(0, 12)}... (${nextStatus}, ${verificationMethod})`
+      : `Government ID uploaded (${nextStatus}, ${verificationMethod})`);
+
+    const nextTier = requireManualReview ? (hasBio ? 'tier_2' : 'tier_1') : (hasBio ? 'tier_3' : 'tier_2');
 
     // 1. Update users table (stores masked ID + SHA-256 hash + NDPA consent timestamp — NEVER raw plaintext ID)
     await pool.query(
       `UPDATE users 
        SET id_type = ?, id_number = ?, id_document_url = ?, id_status = ?,
+           id_number_hash = ?,
            nin_hash = CASE WHEN ? = 'nin' THEN ? ELSE nin_hash END,
+           id_review_notes = NULL,
+           verification_method = ?,
            biometric_consent_at = COALESCE(biometric_consent_at, NOW()),
-           is_id_verified = ${requireManualReview ? 'is_id_verified' : 'TRUE'},
+           is_id_verified = ${requireManualReview ? 'FALSE' : 'TRUE'},
            id_verified_at = ${requireManualReview ? 'NULL' : 'NOW()'},
            kyc_tier = ?
        WHERE id = ?`,
-      [cleanType, maskedIdNumber, documentUrl, nextStatus, cleanType, idNumberHash, nextTier, userId]
+      [cleanType, maskedIdNumber, documentUrl, nextStatus, idNumberHash, cleanType, idNumberHash, verificationMethod, nextTier, userId]
     );
 
     // 2. Propagate verification permanently across ALL businesses linked to this user (masked ID only)
@@ -467,7 +506,186 @@ class KycService {
       id_number: maskedIdNumber,
       document_hash: documentHash || null,
       id_status: nextStatus,
+      verification_method: verificationMethod,
+      requires_manual_review: requireManualReview,
       verified_at: requireManualReview ? null : new Date().toISOString()
+    };
+  }
+
+  /**
+   * Admin Compliance Queue: list Government ID submissions for human review
+   */
+  static async listKycReviewQueue({ status = 'pending', limit = 50 } = {}) {
+    const cleanStatus = ['pending', 'verified', 'rejected', 'all'].includes(status) ? status : 'pending';
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
+
+    const whereClause = cleanStatus === 'all'
+      ? `u.id_document_url IS NOT NULL AND u.is_active = 1`
+      : `u.id_status = ? AND u.id_document_url IS NOT NULL AND u.is_active = 1`;
+    const params = cleanStatus === 'all' ? [safeLimit] : [cleanStatus, safeLimit];
+
+    const [rows] = await pool.query(
+      `SELECT
+        u.id AS user_id,
+        u.full_name,
+        u.phone,
+        u.email,
+        u.account_type,
+        u.id_type,
+        u.id_number,
+        u.id_status,
+        u.id_verified_at,
+        u.id_review_notes,
+        u.id_reviewed_at,
+        u.verification_method,
+        u.is_biometric_verified,
+        u.biometric_confidence,
+        u.updated_at AS submitted_at,
+        (u.id_document_url IS NOT NULL) AS has_document,
+        MAX(b.id) AS business_id,
+        MAX(b.name) AS business_name,
+        MAX(b.is_bank_verified) AS is_bank_verified,
+        MAX(b.bank_name) AS bank_name,
+        MAX(b.verified_account_name) AS verified_account_name
+      FROM users u
+      LEFT JOIN business_members bm ON bm.user_id = u.id AND bm.role = 'owner'
+      LEFT JOIN businesses b ON b.id = bm.business_id
+      WHERE ${whereClause}
+      GROUP BY u.id, u.full_name, u.phone, u.email, u.account_type, u.id_type, u.id_number, u.id_status, u.id_verified_at, u.id_review_notes, u.id_reviewed_at, u.verification_method, u.is_biometric_verified, u.biometric_confidence, u.updated_at, u.id_document_url
+      ORDER BY u.updated_at DESC
+      LIMIT ?`,
+      params
+    );
+
+    const [counts] = await pool.query(
+      `SELECT
+        SUM(CASE WHEN id_status = 'pending' AND id_document_url IS NOT NULL AND is_active = 1 THEN 1 ELSE 0 END) AS pending_count,
+        SUM(CASE WHEN id_status = 'verified' AND id_document_url IS NOT NULL AND is_active = 1 THEN 1 ELSE 0 END) AS verified_count,
+        SUM(CASE WHEN id_status = 'rejected' AND id_document_url IS NOT NULL AND is_active = 1 THEN 1 ELSE 0 END) AS rejected_count
+       FROM users`
+    );
+
+    return {
+      status_filter: cleanStatus,
+      counts: {
+        pending: Number(counts[0]?.pending_count || 0),
+        verified: Number(counts[0]?.verified_count || 0),
+        rejected: Number(counts[0]?.rejected_count || 0)
+      },
+      items: rows.map(r => ({
+        ...r,
+        is_biometric_verified: Boolean(r.is_biometric_verified),
+        is_bank_verified: Boolean(r.is_bank_verified),
+        has_document: Boolean(r.has_document)
+      }))
+    };
+  }
+
+  /**
+   * Admin Compliance Review: approve or reject a user's submitted Government ID
+   */
+  static async reviewGovernmentId({ targetUserId, adminUserId, decision, notes = '' }) {
+    const cleanDecision = String(decision || '').toLowerCase().trim();
+    if (!['approve', 'reject'].includes(cleanDecision)) {
+      throw new AppError("Decision must be either 'approve' or 'reject'.", 400, 'INVALID_DECISION');
+    }
+
+    const cleanNotes = String(notes || '').trim().slice(0, 500);
+    if (cleanDecision === 'reject' && cleanNotes.length < 5) {
+      throw new AppError('Please provide a clear rejection reason (at least 5 characters) so the user knows what to re-upload.', 400, 'REJECTION_REASON_REQUIRED');
+    }
+
+    const [userRows] = await pool.query(
+      'SELECT id, full_name, id_type, id_number, id_document_url, is_biometric_verified FROM users WHERE id = ? AND is_active = 1',
+      [targetUserId]
+    );
+    if (userRows.length === 0) {
+      throw new AppError('User account not found.', 404, 'USER_NOT_FOUND');
+    }
+    const target = userRows[0];
+    if (!target.id_document_url) {
+      throw new AppError('This user has not uploaded a Government ID document.', 400, 'NO_ID_DOCUMENT');
+    }
+
+    const nextStatus = cleanDecision === 'approve' ? 'verified' : 'rejected';
+    const hasBio = Boolean(target.is_biometric_verified);
+
+    if (cleanDecision === 'approve') {
+      const nextTier = hasBio ? 'tier_3' : 'tier_2';
+      await pool.query(
+        `UPDATE users
+         SET id_status = 'verified',
+             is_id_verified = TRUE,
+             id_verified_at = NOW(),
+             id_review_notes = ?,
+             id_reviewed_by = ?,
+             id_reviewed_at = NOW(),
+             verification_method = CASE WHEN verification_method = 'bank_nuban_plus_id' THEN 'bank_nuban_plus_id' ELSE 'manual_review' END,
+             kyc_tier = ?,
+             updated_at = NOW()
+         WHERE id = ?`,
+        [cleanNotes || 'Approved by compliance reviewer', adminUserId, nextTier, targetUserId]
+      );
+
+      await pool.query(
+        `UPDATE businesses
+         SET id_status = 'verified',
+             id_verified_at = NOW(),
+             verification_status = 'verified',
+             trust_status = 'safe',
+             trust_score = GREATEST(COALESCE(trust_score, 50), 85),
+             business_tier = ?,
+             updated_at = NOW()
+         WHERE id IN (SELECT business_id FROM business_members WHERE user_id = ?)`,
+        [nextTier, targetUserId]
+      );
+    } else {
+      await pool.query(
+        `UPDATE users
+         SET id_status = 'rejected',
+             is_id_verified = FALSE,
+             id_verified_at = NULL,
+             id_review_notes = ?,
+             id_reviewed_by = ?,
+             id_reviewed_at = NOW(),
+             kyc_tier = CASE WHEN is_biometric_verified = 1 THEN 'tier_2' ELSE 'tier_1' END,
+             updated_at = NOW()
+         WHERE id = ?`,
+        [cleanNotes, adminUserId, targetUserId]
+      );
+
+      await pool.query(
+        `UPDATE businesses
+         SET id_status = 'rejected',
+             id_verified_at = NULL,
+             verification_status = CASE WHEN is_bank_verified = 1 THEN verification_status ELSE 'unverified' END,
+             updated_at = NOW()
+         WHERE id IN (SELECT business_id FROM business_members WHERE user_id = ?)`,
+        [targetUserId]
+      );
+    }
+
+    await pool.query(
+      `INSERT INTO id_verification_logs (id, user_id, business_id, id_type, id_number, id_document_url, status, notes, created_at)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NOW())`,
+      [
+        crypto.randomUUID(),
+        targetUserId,
+        target.id_type || 'nin',
+        target.id_number || '***',
+        target.id_document_url,
+        nextStatus,
+        `Admin ${cleanDecision} by ${adminUserId.slice(0, 8)}: ${cleanNotes || 'Reviewed'}`
+      ]
+    );
+
+    return {
+      user_id: targetUserId,
+      full_name: target.full_name,
+      id_status: nextStatus,
+      review_notes: cleanNotes || null,
+      reviewed_by: adminUserId,
+      reviewed_at: new Date().toISOString()
     };
   }
 
@@ -476,7 +694,7 @@ class KycService {
    */
   static async getStatus(userId, businessId) {
     const [userRows] = await pool.query(
-      'SELECT id, full_name, email, account_type, phone, phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at, kyc_tier, id_type, id_number, id_document_url, id_status, id_verified_at FROM users WHERE id = ?',
+      'SELECT id, full_name, email, account_type, phone, phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at, kyc_tier, id_type, id_number, id_document_url, id_status, id_verified_at, id_review_notes, verification_method FROM users WHERE id = ?',
       [userId]
     );
 
@@ -497,7 +715,7 @@ class KycService {
     const isBiometricVerified = Boolean(user.is_biometric_verified || businessData?.is_biometric_verified);
     const isBankVerified = Boolean(businessData?.is_bank_verified);
     const isIdVerified = user.id_status === 'verified' || businessData?.id_status === 'verified';
-    const isComplete = isIdVerified && isBiometricVerified;
+    const isComplete = isBiometricVerified && (isIdVerified || isBankVerified);
 
     let computedTier = 'tier_1';
     if (isComplete) {
@@ -576,6 +794,8 @@ class KycService {
         has_id_document: Boolean(user.id_document_url),
         id_status: user.id_status || 'unverified',
         id_verified_at: user.id_verified_at,
+        id_review_notes: user.id_review_notes || null,
+        verification_method: user.verification_method || null,
         kyc_tier: computedTier
       },
       business: businessData ? {
@@ -598,9 +818,11 @@ class KycService {
         business_tier: computedTier
       } : null,
       account_type: accountType,
-      is_verified: isIdVerified || isBiometricVerified,
+      is_verified: isIdVerified || isBiometricVerified || isBankVerified,
       is_id_verified: isIdVerified,
       is_complete: isComplete,
+      nuban_live_enabled: NubanService.isLiveConfigured() || process.env.NODE_ENV !== 'production',
+      manual_review_required: process.env.KYC_REQUIRE_MANUAL_REVIEW === 'true',
       verification_checklist: checklist,
       verification_gate_message: !isComplete
         ? (!isIdVerified 

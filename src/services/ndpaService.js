@@ -168,6 +168,9 @@ export class NdpaService {
              id_document_url = NULL,
              id_status = 'unverified',
              id_verified_at = NULL,
+             id_review_notes = NULL,
+             id_number_hash = NULL,
+             verification_method = NULL,
              nin_hash = NULL,
              kyc_tier = CASE WHEN is_biometric_verified = 1 THEN 'tier_2' ELSE 'tier_1' END,
              updated_at = NOW()
