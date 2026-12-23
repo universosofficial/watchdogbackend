@@ -48,35 +48,38 @@ const configuredOrigins = (process.env.CORS_ORIGIN || '')
   .map(o => o.trim())
   .filter(Boolean);
 
-const allowedOrigins = [
+const isProd = process.env.NODE_ENV === 'production';
+const allowedOrigins = new Set([
   ...configuredOrigins,
   'https://watchdogfrontend.vercel.app',
   'https://watchdog.univasos.com',
   'https://app.watchdog.univasos.com',
   'https://univaswatchdog.com',
   'https://www.univaswatchdog.com',
-  'http://localhost:4200',
-  'http://localhost:4300',
-  'http://localhost:3000',
-  'http://127.0.0.1:4200',
-  'http://127.0.0.1:4300',
-  'http://127.0.0.1:3000'
-].filter(Boolean);
+  // Capacitor native mobile app webview origins
+  'capacitor://localhost',
+  'https://localhost',
+  'http://localhost',
+  ...(isProd ? [] : [
+    'http://localhost:4200',
+    'http://localhost:4300',
+    'http://localhost:3000',
+    'http://127.0.0.1:4200',
+    'http://127.0.0.1:4298',
+    'http://127.0.0.1:4299',
+    'http://127.0.0.1:4300',
+    'http://127.0.0.1:3000'
+  ])
+].filter(Boolean));
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. server-to-server, curl, mobile native webviews)
-      if (
-        !origin || 
-        allowedOrigins.includes(origin) || 
-        origin.endsWith('.vercel.app') || 
-        origin.endsWith('univasos.com') ||
-        origin.endsWith('univaswatchdog.com')
-      ) {
+      // Allow requests with no Origin header (server-to-server, webhooks, curl, native clients)
+      if (!origin || allowedOrigins.has(origin)) {
         return callback(null, true);
       }
-      if (process.env.NODE_ENV === 'production') {
+      if (isProd) {
         return callback(new Error('Cross-Origin Request Blocked by Security Policy'));
       }
       console.warn(`[CORS] Allowing non-whitelisted origin in development: ${origin}`);
@@ -101,13 +104,14 @@ app.use(cookieParser());
 // Global Rate Limiting on API v1
 app.use('/api/v1', globalRateLimiter);
 
-// Request Logger
+// Request Logger (redacts sensitive query parameters such as sig/token from logs)
 app.use((req, res, next) => {
   const start = Date.now();
   res.on('finish', () => {
     const duration = Date.now() - start;
     if (!req.originalUrl.includes('/health')) {
-      console.log(`[HTTP] ${req.method} ${req.originalUrl} - ${res.statusCode} (${duration}ms)`);
+      const safeUrl = req.originalUrl.replace(/([?&](?:token|sig|password|otp|code)=)[^&]*/gi, '$1[REDACTED]');
+      console.log(`[HTTP] ${req.method} ${safeUrl} - ${res.statusCode} (${duration}ms)`);
     }
   });
   next();
@@ -141,12 +145,14 @@ app.get(['/api/health', '/api/v1/health'], async (req, res) => {
   });
 });
 
-// OpenAPI 3.0 Specification & Swagger UI
-app.get('/api/v1/docs/swagger.json', (req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-  res.send(swaggerSpec);
-});
-app.use('/api/v1/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, swaggerOptions));
+// OpenAPI 3.0 Specification & Swagger UI (disabled in production to reduce reconnaissance surface)
+if (process.env.NODE_ENV !== 'production') {
+  app.get('/api/v1/docs/swagger.json', (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.send(swaggerSpec);
+  });
+  app.use('/api/v1/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, swaggerOptions));
+}
 
 // Mount API v1 Routers
 app.use('/api/v1/auth', authRoutes);

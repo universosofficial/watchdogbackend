@@ -19,9 +19,8 @@ export async function authenticate(req, res, next) {
       token = req.cookies[AUTH_COOKIE_NAME];
     } else if (authHeader && authHeader.startsWith('Bearer ')) {
       token = authHeader.split(' ')[1];
-    } else if (req.query && req.query.token) {
-      token = req.query.token;
     }
+    // Security: Never accept full bearer JWTs in URL query strings (?token=) to prevent log/Referer leakage.
 
     if (!token) {
       return sendError(
@@ -58,9 +57,9 @@ export async function authenticate(req, res, next) {
       return sendError(res, 'Invalid authentication token', 'TOKEN_INVALID', 401);
     }
 
-    // Verify user exists and is active in database
+    // Verify user exists, is active, and token version matches (immediate revocation support)
     const [users] = await pool.query(
-      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier, is_active FROM users WHERE id = ?',
+      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier, is_active, token_version FROM users WHERE id = ?',
       [decoded.userId]
     );
 
@@ -72,12 +71,24 @@ export async function authenticate(req, res, next) {
       return sendError(res, 'This account has been deactivated.', 'ACCOUNT_DEACTIVATED', 403);
     }
 
+    const currentTokenVersion = Number(users[0].token_version || 1);
+    const tokenTv = decoded.tv !== undefined ? Number(decoded.tv) : null;
+    if ((tokenTv !== null && tokenTv !== currentTokenVersion) || (tokenTv === null && currentTokenVersion > 1)) {
+      return sendError(
+        res,
+        'Your session has been signed out or invalidated. Please sign in again.',
+        'TOKEN_REVOKED',
+        401
+      );
+    }
+
     // Attach contextual information to the request
     req.user = users[0];
     req.userId = decoded.userId;
     req.businessId = decoded.businessId || null;
     req.role = decoded.role || null;
     req.persona = decoded.persona || users[0].active_persona || 'buyer';
+    req.tokenVersion = currentTokenVersion;
 
     next();
   } catch (error) {

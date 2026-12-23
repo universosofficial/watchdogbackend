@@ -1097,6 +1097,20 @@ export class DealService {
         );
       }
 
+      // Security: If the creator addressed this deal to a specific invited_phone, ensure only that invited user can claim it
+      if (deal.invited_phone && String(deal.invited_phone).trim()) {
+        const [claimUsers] = await conn.query('SELECT phone FROM users WHERE id = ? LIMIT 1', [userId]);
+        const callerDigits = String(claimUsers[0]?.phone || '').replace(/\D/g, '').slice(-10);
+        const invitedDigits = String(deal.invited_phone).replace(/\D/g, '').slice(-10);
+        if (invitedDigits.length >= 9 && callerDigits !== invitedDigits) {
+          throw new AppError(
+            'This deal invitation was addressed to a different phone number and cannot be claimed by your account.',
+            403,
+            'DEAL_INVITE_PHONE_MISMATCH'
+          );
+        }
+      }
+
       // Only open draft / awaiting_acceptance deals can be claimed via link or reference number
       if (!['draft', 'awaiting_acceptance'].includes(deal.status)) {
         throw new AppError(

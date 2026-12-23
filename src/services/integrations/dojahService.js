@@ -349,16 +349,45 @@ class DojahService {
   }
 
   /**
-   * Biometric Facial Liveness & Similarity Check
+   * Biometric Facial Liveness & Similarity Check (Fail-Closed Architecture)
    */
   static async performLivenessCheck({ selfieImageBase64, idPhotoBase64, userId, businessId }) {
     const reference = `DOJAH-BIO-${Date.now()}-${crypto.randomInt(1000, 9999)}`;
     const logId = crypto.randomUUID();
 
-    let livenessScore = 97;
-    let matchScore = 95;
+    // Validate image payload strictly before attempting biometric processing
+    if (!selfieImageBase64 || typeof selfieImageBase64 !== 'string') {
+      const err = new Error('A valid facial image snapshot is required for liveness verification.');
+      err.status = 400;
+      err.code = 'INVALID_SELFIE_IMAGE';
+      throw err;
+    }
+    const stripped = selfieImageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+    const rawBuf = Buffer.from(stripped, 'base64');
+    if (rawBuf.length < 40 || rawBuf.length > 5 * 1024 * 1024) {
+      const err = new Error('Facial image snapshot is invalid or exceeds the 5MB limit.');
+      err.status = 400;
+      err.code = 'INVALID_SELFIE_IMAGE';
+      throw err;
+    }
 
-    if (!this.isMock() && selfieImageBase64) {
+    // Fail-closed defaults: NEVER pre-populate passing confidence scores
+    let livenessScore = 0;
+    let matchScore = 0;
+
+    if (this.isMock()) {
+      if (process.env.ENFORCE_LIVE_BIOMETRICS === 'true') {
+        const err = new Error('Live biometric verification provider is required in this environment.');
+        err.status = 503;
+        err.code = 'BIOMETRIC_PROVIDER_UNCONFIGURED';
+        throw err;
+      }
+      if (process.env.NODE_ENV === 'production') {
+        console.warn('[SECURITY WARNING] Dojah biometric liveness running in sandbox mode. Set DOJAH_ENV=production with live credentials and ENFORCE_LIVE_BIOMETRICS=true.');
+      }
+      livenessScore = 97;
+      matchScore = 95;
+    } else {
       const baseUrl = process.env.DOJAH_BASE_URL || 'https://api.dojah.io';
       const apiKey = process.env.DOJAH_API_KEY;
       const appId = process.env.DOJAH_APP_ID;
@@ -377,13 +406,26 @@ class DojahService {
           })
         });
 
-        const data = await response.json();
-        if (response.ok && data.entity) {
-          livenessScore = Math.round((data.entity.liveness_score || 0.95) * 100);
-          matchScore = Math.round((data.entity.similarity_score || 0.95) * 100);
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.entity) {
+          console.error('[Dojah Biometrics Rejected/Failed]:', response.status, data);
+          const err = new Error('Biometric liveness provider could not verify your face. Please retry in good lighting.');
+          err.status = 502;
+          err.code = 'BIOMETRIC_VERIFICATION_FAILED';
+          throw err;
         }
+
+        livenessScore = Math.round(Number(data.entity.liveness_score || 0) * 100);
+        matchScore = idPhotoBase64
+          ? Math.round(Number(data.entity.similarity_score || 0) * 100)
+          : livenessScore;
       } catch (err) {
         console.error('[Dojah Biometrics Error]:', err.message);
+        if (err.status) throw err;
+        const providerErr = new Error('Unable to reach biometric verification service. Please try again shortly.');
+        providerErr.status = 502;
+        providerErr.code = 'BIOMETRIC_PROVIDER_UNAVAILABLE';
+        throw providerErr;
       }
     }
 
@@ -514,10 +556,17 @@ class DojahService {
       }
     }
 
-    let livenessScore = 98;
-    let similarityScore = 96;
+    // Fail-closed defaults for step-up biometric match
+    let livenessScore = 0;
+    let similarityScore = 0;
 
-    if (!this.isMock() && baselineBase64) {
+    if (!this.isMock()) {
+      if (!baselineBase64) {
+        const err = new Error('No enrolled biometric baseline found. Complete initial verification first.');
+        err.status = 400;
+        err.code = 'BIOMETRIC_BASELINE_MISSING';
+        throw err;
+      }
       const baseUrl = process.env.DOJAH_BASE_URL || 'https://api.dojah.io';
       const apiKey = process.env.DOJAH_API_KEY;
       const appId = process.env.DOJAH_APP_ID;
@@ -536,15 +585,32 @@ class DojahService {
           })
         });
 
-        const data = await response.json();
-        if (response.ok && data.entity) {
-          livenessScore = Math.round((data.entity.liveness_score || 0.95) * 100);
-          similarityScore = Math.round((data.entity.similarity_score || 0.95) * 100);
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.entity) {
+          const err = new Error('Biometric step-up check failed. Please retry in good lighting.');
+          err.status = 502;
+          err.code = 'BIOMETRIC_VERIFICATION_FAILED';
+          throw err;
         }
+        livenessScore = Math.round(Number(data.entity.liveness_score || 0) * 100);
+        similarityScore = Math.round(Number(data.entity.similarity_score || 0) * 100);
       } catch (err) {
         console.error('[Dojah Step-Up Biometrics Error]:', err.message);
+        if (err.status) throw err;
+        const providerErr = new Error('Unable to reach biometric verification service.');
+        providerErr.status = 502;
+        providerErr.code = 'BIOMETRIC_PROVIDER_UNAVAILABLE';
+        throw providerErr;
       }
     } else {
+      if (process.env.ENFORCE_LIVE_BIOMETRICS === 'true') {
+        const err = new Error('Live biometric verification provider is required in this environment.');
+        err.status = 503;
+        err.code = 'BIOMETRIC_PROVIDER_UNCONFIGURED';
+        throw err;
+      }
+      livenessScore = 98;
+      similarityScore = 96;
       // If no baseline image existed yet on disk or cloud, save this live snapshot as the persistent baseline
       if (!user.biometric_baseline_path) {
         try {

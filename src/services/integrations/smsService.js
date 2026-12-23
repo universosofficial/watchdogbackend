@@ -137,7 +137,7 @@ class SmsService {
    * Supports 'registration', 'password_reset', and 'login'.
    */
   static async sendOtp(phone, purpose) {
-    const validPurposes = ['registration', 'login', 'password_reset'];
+    const validPurposes = ['registration', 'login', 'password_reset', 'phone_change'];
     if (!validPurposes.includes(purpose)) {
       throw new AppError(`Invalid OTP purpose. Must be one of: ${validPurposes.join(', ')}`, 400, 'INVALID_OTP_PURPOSE');
     }

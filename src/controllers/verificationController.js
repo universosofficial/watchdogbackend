@@ -180,6 +180,25 @@ export async function getTrustRadar(req, res, next) {
       return sendError(res, 'Business ID is required to evaluate trust radar', 'MISSING_BUSINESS_ID', 400);
     }
 
+    // Security (IDOR protection): Only allow looking up own business OR a counterparty on a shared deal
+    if (req.businessId && targetBusinessId !== req.businessId) {
+      const [sharedDeals] = await pool.query(
+        `SELECT id FROM deals
+         WHERE (creator_business_id = ? AND counterparty_business_id = ?)
+            OR (creator_business_id = ? AND counterparty_business_id = ?)
+         LIMIT 1`,
+        [req.businessId, targetBusinessId, targetBusinessId, req.businessId]
+      );
+      if (sharedDeals.length === 0) {
+        return sendError(
+          res,
+          'Access denied: You can only view Trust Radar details for your own business or an active trading partner.',
+          'FORBIDDEN',
+          403
+        );
+      }
+    }
+
     const result = await TrustRadarService.evaluateBusinessTrust(targetBusinessId);
     return sendSuccess(res, result);
   } catch (error) {

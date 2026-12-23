@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import pool, { getConnection } from '../config/db.js';
 import storageService from '../services/storageService.js';
 import ActivityService from '../services/activityService.js';
+import { getDerivedSigningKey } from '../utils/jwt.js';
 import { sendSuccess, sendError, AppError } from '../utils/response.js';
 
 /**
@@ -141,7 +142,7 @@ export async function listEvidence(req, res, next) {
   }
 }
 
-const SIGNED_MEDIA_SECRET = process.env.JWT_SECRET || 'secure_signed_media_secret_change_in_prod';
+const SIGNED_MEDIA_SECRET = getDerivedSigningKey('dw-signed-media-v1', process.env.SIGNED_MEDIA_SECRET);
 
 /**
  * Generate a cryptographically signed, time-limited URL for secure evidence viewing.

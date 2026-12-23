@@ -4,12 +4,13 @@ import {
   getPublicBlacklist,
   getRegistryStats
 } from '../controllers/registryController.js';
+import { authenticate } from '../middleware/auth.js';
 
 const router = Router();
 
-// Public endpoints (no auth required)
-router.get('/search', searchRegistry);
-router.get('/blacklist', getPublicBlacklist);
-router.get('/stats', getRegistryStats);
+// Protected registry lookups (authenticated users only; prevents unauthenticated scraping)
+router.get('/search', authenticate, searchRegistry);
+router.get('/blacklist', authenticate, getPublicBlacklist);
+router.get('/stats', authenticate, getRegistryStats);
 
 export default router;

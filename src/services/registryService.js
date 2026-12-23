@@ -99,12 +99,11 @@ export class RegistryService {
     );
 
     return {
-      total_monitored_entities: (bizStats[0].total_registered || 0) + 124, // baseline registry
-      watchdog_cleared_entities: (bizStats[0].total_cleared || 0) + 86,
-      active_blacklisted_defaults: Math.max(bizStats[0].total_blacklisted || 0, blacklistCount[0].active_defaults || 0),
-      total_covenants_honored: (bizStats[0].total_covenants_fulfilled || 0) + 214,
-      total_volume_watched: dealStats[0].total_volume_watched || 0,
-      enforcement_agencies_integrated: ['FCCPC', 'LASRERA', 'Police SFU', 'CRC Credit Bureau']
+      total_monitored_entities: bizStats[0].total_registered || 0,
+      watchdog_cleared_entities: bizStats[0].total_cleared || 0,
+      active_blacklisted_defaults: 0,
+      total_covenants_honored: bizStats[0].total_covenants_fulfilled || 0,
+      notice: 'Watchdog provides neutral electronic recordkeeping and does not publish a public defamatory blacklist.'
     };
   }
 }

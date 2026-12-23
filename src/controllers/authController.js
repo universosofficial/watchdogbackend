@@ -1,9 +1,9 @@
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import pool, { getConnection } from '../config/db.js';
-import { signToken } from '../utils/jwt.js';
+import { signToken, verifyToken } from '../utils/jwt.js';
 import { sendSuccess, sendError } from '../utils/response.js';
-import { setAuthCookie, clearAuthCookie } from '../utils/cookieHelper.js';
+import { setAuthCookie, clearAuthCookie, AUTH_COOKIE_NAME } from '../utils/cookieHelper.js';
 import SmsService from '../services/integrations/smsService.js';
 import TrustRadarService from '../services/trustRadarService.js';
 import { storageService } from '../services/storageService.js';
@@ -23,7 +23,7 @@ export async function requestOtp(req, res) {
 
     const normalizedPhone = SmsService.normalizePhoneNumber(phone);
 
-    if (purpose === 'registration') {
+    if (purpose === 'registration' || purpose === 'phone_change') {
       const [existing] = await pool.query('SELECT id FROM users WHERE phone = ?', [normalizedPhone]);
       if (existing.length > 0) {
         return sendError(res, 'An account with this phone number is already registered', 'PHONE_ALREADY_EXISTS', 409);
@@ -227,7 +227,8 @@ export async function verifyPhoneRegistration(req, res) {
       userId,
       businessId,
       role: 'owner',
-      persona: normalizedPersona
+      persona: normalizedPersona,
+      tv: 1
     });
 
     const trustRadar = await TrustRadarService.evaluateBusinessTrust(businessId);
@@ -293,7 +294,7 @@ export async function loginPhone(req, res) {
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at,
               id_type, id_number, id_status, id_verified_at,
-              nin_hash, kyc_tier, is_active, country_code, default_currency, 
+              nin_hash, kyc_tier, is_active, token_version, country_code, default_currency, 
               active_persona, is_id_verified 
        FROM users WHERE phone = ?`,
       [normalizedPhone]
@@ -360,7 +361,8 @@ export async function loginPhone(req, res) {
       userId: user.id,
       businessId,
       role,
-      persona: activePersona
+      persona: activePersona,
+      tv: Number(user.token_version || 1)
     });
 
     const isPhoneVerified = !!user.phone_verified_at;
@@ -434,7 +436,7 @@ export async function login(req, res) {
   try {
     const [users] = await pool.query(
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
-              phone_verified_at, nin_hash, kyc_tier, country_code, default_currency, 
+              phone_verified_at, nin_hash, kyc_tier, is_active, token_version, country_code, default_currency, 
               active_persona, is_id_verified 
        FROM users WHERE email = ?`,
       [normalizedEmail]
@@ -445,6 +447,9 @@ export async function login(req, res) {
     }
 
     const user = users[0];
+    if (user.is_active === 0 || user.is_active === false) {
+      return sendError(res, 'This account has been deactivated. Contact privacy@univaswatchdog.com for assistance.', 'ACCOUNT_DEACTIVATED', 403);
+    }
     const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
       return sendError(res, 'Invalid credentials', 'INVALID_CREDENTIALS', 401);
@@ -472,7 +477,8 @@ export async function login(req, res) {
       userId: user.id,
       businessId,
       role,
-      persona: activePersona
+      persona: activePersona,
+      tv: Number(user.token_version || 1)
     });
 
     setAuthCookie(res, token);
@@ -517,6 +523,16 @@ export async function register(req, res) {
   }
 
   // 2. Universal / API client registration with email
+  // Security: In production with SMS OTP enabled, block unverified email-only signup to prevent OTP bypass.
+  if (process.env.NODE_ENV === 'production' && process.env.REQUIRE_SMS_OTP !== 'false') {
+    return sendError(
+      res,
+      'Please register using your mobile phone number with SMS OTP verification.',
+      'REGISTRATION_OTP_REQUIRED',
+      403
+    );
+  }
+
   if (!email || !String(email).trim()) {
     if (phone) return registerPhone(req, res);
     return sendError(res, 'Email address is required', 'MISSING_REQUIRED_FIELDS', 400);
@@ -561,13 +577,14 @@ export async function register(req, res) {
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
     const userFullName = String(full_name).trim();
 
+    // Security: NEVER auto-grant KYC/ID/biometric/bank verification on account registration.
     await conn.query(
       `INSERT INTO users (
         id, email, password_hash, full_name, account_type, phone,
         country_code, default_currency, active_persona, is_id_verified,
         phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version,
-        is_biometric_verified, kyc_tier, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'NG', 'NGN', 'buyer', TRUE, NOW(), NOW(), NOW(), '1.0', TRUE, 'tier_3', NOW(), NOW())`,
+        is_biometric_verified, kyc_tier, token_version, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'NG', 'NGN', 'buyer', FALSE, NULL, NOW(), NOW(), '2.0', FALSE, 'tier_1', 1, NOW(), NOW())`,
       [userId, normalizedEmail, passwordHash, userFullName, business_name ? 'corporate' : 'individual', normalizedPhone]
     );
 
@@ -583,7 +600,7 @@ export async function register(req, res) {
           id, name, entity_type, country_code, rc_number, address,
           verification_status, cac_status, business_tier, trust_score, trust_status,
           is_bank_verified, is_biometric_verified, created_at, updated_at
-        ) VALUES (?, ?, 'corporate', 'NG', ?, ?, 'verified', 'verified', 'tier_3', 85, 'safe', TRUE, TRUE, NOW(), NOW())`,
+        ) VALUES (?, ?, 'corporate', 'NG', ?, ?, 'unverified', 'unverified', 'tier_1', 50, 'provisional', FALSE, FALSE, NOW(), NOW())`,
         [businessId, tradeName, rc_number || null, address || null]
       );
 
@@ -601,10 +618,10 @@ export async function register(req, res) {
         country_code: 'NG',
         rc_number: rc_number || null,
         address: address || null,
-        verification_status: 'verified',
-        business_tier: 'tier_3',
-        trust_score: 85,
-        trust_status: 'safe',
+        verification_status: 'unverified',
+        business_tier: 'tier_1',
+        trust_score: 50,
+        trust_status: 'provisional',
         role: 'owner'
       };
     }
@@ -615,7 +632,8 @@ export async function register(req, res) {
       userId,
       businessId,
       role: businessProfile ? 'owner' : null,
-      persona: 'buyer'
+      persona: 'buyer',
+      tv: 1
     });
 
     setAuthCookie(res, token);
@@ -630,9 +648,9 @@ export async function register(req, res) {
         country_code: 'NG',
         default_currency: 'NGN',
         active_persona: 'buyer',
-        phone_verified: true,
-        is_id_verified: true,
-        kyc_tier: 'tier_3'
+        phone_verified: false,
+        is_id_verified: false,
+        kyc_tier: 'tier_1'
       },
       business: businessProfile,
       available_businesses: businessProfile ? [businessProfile] : [],
@@ -780,7 +798,8 @@ export async function switchPersona(req, res) {
       userId: req.userId,
       businessId: req.businessId,
       role: req.role,
-      persona
+      persona,
+      tv: Number(req.tokenVersion || 1)
     });
 
     setAuthCookie(res, token);
@@ -828,7 +847,8 @@ export async function switchBusiness(req, res) {
       userId: req.userId,
       businessId: business.id,
       role: business.role,
-      persona: req.persona || 'buyer'
+      persona: req.persona || 'buyer',
+      tv: Number(req.tokenVersion || 1)
     });
 
     setAuthCookie(res, token);
@@ -852,9 +872,31 @@ export async function switchBusiness(req, res) {
  * Clears HttpOnly authentication cookie and terminates session
  */
 export async function logout(req, res) {
+  try {
+    // Immediately revoke all active JWTs for this user by incrementing token_version
+    const authHeader = req.headers.authorization;
+    const rawToken =
+      (req.cookies && req.cookies[AUTH_COOKIE_NAME]) ||
+      (authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null);
+    if (rawToken && !rawToken.startsWith('dw_live_sec_') && !rawToken.startsWith('dw_test_sec_')) {
+      try {
+        const decoded = verifyToken(rawToken);
+        if (decoded?.userId) {
+          await pool.query(
+            'UPDATE users SET token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = ?',
+            [decoded.userId]
+          );
+        }
+      } catch {
+        // Ignore expired/invalid token on logout
+      }
+    }
+  } catch (err) {
+    console.warn('[Logout Token Revocation Warning]:', err.message);
+  }
   clearAuthCookie(res);
   return sendSuccess(res, {
-    message: 'Signed out successfully. Secure HttpOnly session terminated.'
+    message: 'Signed out successfully. Active session tokens have been revoked.'
   });
 }
 
@@ -891,7 +933,10 @@ export async function forgotPasswordReset(req, res) {
     }
 
     const newHash = await bcrypt.hash(new_password, BCRYPT_ROUNDS);
-    await pool.query('UPDATE users SET password_hash = ?, updated_at = NOW() WHERE phone = ?', [newHash, normalizedPhone]);
+    await pool.query(
+      'UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE phone = ?',
+      [newHash, normalizedPhone]
+    );
 
     return sendSuccess(res, {
       success: true,
@@ -910,7 +955,7 @@ export async function forgotPasswordReset(req, res) {
  */
 export async function updateUserProfile(req, res) {
   const userId = req.userId;
-  const { full_name, email, phone, default_currency, business_name, address, avatar_url } = req.body;
+  const { full_name, email, phone, phone_change_otp, default_currency, business_name, address, avatar_url } = req.body;
 
   try {
     const [users] = await pool.query('SELECT * FROM users WHERE id = ?', [userId]);
@@ -919,9 +964,54 @@ export async function updateUserProfile(req, res) {
     }
 
     const current = users[0];
-    const updatedName = full_name ? full_name.trim() : current.full_name;
+    const requestedName = full_name ? full_name.trim() : current.full_name;
+    const isIdentityVerified = Boolean(current.id_status === 'verified' || current.is_id_verified);
+    if (isIdentityVerified && full_name && requestedName.toLowerCase() !== String(current.full_name || '').trim().toLowerCase()) {
+      return sendError(
+        res,
+        'Your legal name is locked after Government ID verification. Contact privacy@univaswatchdog.com for a verified name correction.',
+        'VERIFIED_IDENTITY_LOCKED',
+        403
+      );
+    }
+
+    const updatedName = requestedName;
     const updatedEmail = email !== undefined ? (email ? email.trim() : null) : current.email;
-    const updatedPhone = phone !== undefined ? (phone ? SmsService.normalizePhoneNumber(phone) : null) : current.phone;
+    const currentNormalizedPhone = current.phone ? SmsService.normalizePhoneNumber(current.phone) : null;
+    const requestedNormalizedPhone = phone !== undefined
+      ? (phone ? SmsService.normalizePhoneNumber(phone) : null)
+      : currentNormalizedPhone;
+
+    let updatedPhone = current.phone;
+    if (requestedNormalizedPhone !== currentNormalizedPhone) {
+      if (!requestedNormalizedPhone) {
+        return sendError(res, 'Phone number cannot be removed from an active account.', 'PHONE_REQUIRED', 400);
+      }
+      // Enforce phone uniqueness across accounts
+      const [phoneConflict] = await pool.query(
+        'SELECT id FROM users WHERE phone = ? AND id != ? LIMIT 1',
+        [requestedNormalizedPhone, userId]
+      );
+      if (phoneConflict.length > 0) {
+        return sendError(res, 'That phone number is already linked to another account.', 'PHONE_ALREADY_EXISTS', 409);
+      }
+      // Security: Require SMS OTP verification before changing account phone number (prevents deal-invite hijacking)
+      if (!phone_change_otp || String(phone_change_otp).trim().length !== 6) {
+        return sendError(
+          res,
+          'Changing your phone number requires a 6-digit SMS verification code sent to the new number.',
+          'PHONE_CHANGE_OTP_REQUIRED',
+          400
+        );
+      }
+      try {
+        await SmsService.verifyOtp(requestedNormalizedPhone, phone_change_otp, 'phone_change');
+      } catch (otpErr) {
+        return sendError(res, otpErr.message || 'Invalid phone change OTP', otpErr.code || 'INVALID_OTP', otpErr.status || 400);
+      }
+      updatedPhone = requestedNormalizedPhone;
+    }
+
     const updatedCurrency = default_currency ? default_currency.trim() : (current.default_currency || 'USD');
     const updatedAvatar = avatar_url !== undefined ? avatar_url : current.avatar_url;
 
@@ -1069,9 +1159,27 @@ export async function changePassword(req, res) {
     }
 
     const newHash = await bcrypt.hash(new_password, 10);
-    await pool.query('UPDATE users SET password_hash = ?, updated_at = NOW() WHERE id = ?', [newHash, userId]);
+    await pool.query(
+      'UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = ?',
+      [newHash, userId]
+    );
 
-    return sendSuccess(res, { message: 'Password updated successfully' }, 200);
+    // Re-issue a fresh session token for the current device so other sessions are invalidated cleanly
+    const [verRow] = await pool.query('SELECT token_version FROM users WHERE id = ?', [userId]);
+    const nextTv = Number(verRow[0]?.token_version || 2);
+    const freshToken = signToken({
+      userId,
+      businessId: req.businessId,
+      role: req.role,
+      persona: req.persona || 'buyer',
+      tv: nextTv
+    });
+    setAuthCookie(res, freshToken);
+
+    return sendSuccess(res, {
+      message: 'Password updated successfully. All other active sessions have been signed out.',
+      token: freshToken
+    }, 200);
   } catch (err) {
     console.error('[ChangePassword Error]:', err);
     return sendError(res, 'Failed changing password', 'INTERNAL_ERROR', 500);
@@ -1107,6 +1215,7 @@ export async function deleteAccount(req, res) {
     await pool.query(
       `UPDATE users 
        SET is_active = 0, 
+           token_version = COALESCE(token_version, 1) + 1,
            email = CONCAT('deleted_', ?, '@erased.univaswatchdog.com'),
            phone = CONCAT('del_', ?),
            avatar_url = NULL,

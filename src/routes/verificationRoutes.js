@@ -19,9 +19,9 @@ const router = Router();
 // Public / Supported Banks List for NUBAN
 router.get('/banks', getSupportedBanks);
 
-// Public / Authenticated Trust Radar lookup
+// Authenticated Trust Radar lookup (strictly scoped to own business or active deal counterparty)
 router.get('/trust-radar', authenticate, getTrustRadar);
-router.get('/trust-radar/:businessId', getTrustRadar);
+router.get('/trust-radar/:businessId', authenticate, getTrustRadar);
 
 // Authenticated verification endpoints
 router.use(authenticate);
