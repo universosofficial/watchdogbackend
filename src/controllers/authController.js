@@ -12,6 +12,66 @@ import { storageService } from '../services/storageService.js';
 import { assertValidFileSignature } from '../utils/fileSecurity.js';
 
 const BCRYPT_ROUNDS = parseInt(process.env.BCRYPT_ROUNDS || '10', 10);
+const MAX_FAILED_LOGIN_ATTEMPTS = parseInt(process.env.MAX_FAILED_LOGIN_ATTEMPTS || '5', 10);
+const ACCOUNT_LOCKOUT_MINUTES = parseInt(process.env.ACCOUNT_LOCKOUT_MINUTES || '15', 10);
+
+function getRemainingLockSeconds(user) {
+  if (!user?.locked_until) return 0;
+  const unlockMs = new Date(user.locked_until).getTime();
+  if (Number.isNaN(unlockMs)) return 0;
+  const diffSec = Math.ceil((unlockMs - Date.now()) / 1000);
+  return diffSec > 0 ? diffSec : 0;
+}
+
+async function recordFailedPasswordAttempt(req, user, meta = {}) {
+  // If a prior lockout window has already expired, start counting cleanly from 1
+  const prevExpiredLock = user.locked_until && new Date(user.locked_until).getTime() <= Date.now();
+  const nextAttempts = prevExpiredLock ? 1 : Number(user.failed_login_attempts || 0) + 1;
+  const shouldLock = nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS;
+
+  if (shouldLock) {
+    await pool.query(
+      `UPDATE users
+       SET failed_login_attempts = ?,
+           locked_until = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+           updated_at = NOW()
+       WHERE id = ?`,
+      [nextAttempts, ACCOUNT_LOCKOUT_MINUTES, user.id]
+    );
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'auth.account_locked',
+      severity: 'critical',
+      actorUserId: user.id,
+      details: { failed_attempts: nextAttempts, lockout_minutes: ACCOUNT_LOCKOUT_MINUTES, ...meta }
+    });
+    return { locked: true, retryAfterSeconds: ACCOUNT_LOCKOUT_MINUTES * 60, attempts: nextAttempts };
+  }
+
+  await pool.query(
+    `UPDATE users
+     SET failed_login_attempts = ?,
+         locked_until = NULL,
+         updated_at = NOW()
+     WHERE id = ?`,
+    [nextAttempts, user.id]
+  );
+  SecurityAuditService.logFromReq(req, {
+    eventType: 'auth.login_failed',
+    severity: 'warning',
+    actorUserId: user.id,
+    details: { reason: 'invalid_password', failed_attempts: nextAttempts, ...meta }
+  });
+  return { locked: false, retryAfterSeconds: 0, attempts: nextAttempts };
+}
+
+async function clearFailedPasswordAttempts(user) {
+  if (Number(user?.failed_login_attempts || 0) > 0 || user?.locked_until) {
+    await pool.query(
+      'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = ?',
+      [user.id]
+    ).catch(() => {});
+  }
+}
 
 /**
  * POST /api/v1/auth/request-otp
@@ -332,8 +392,8 @@ export async function loginPhone(req, res) {
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at,
               id_type, id_number, id_status, id_verified_at,
-              nin_hash, kyc_tier, is_active, token_version, country_code, default_currency, 
-              active_persona, is_id_verified 
+              nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
+              country_code, default_currency, active_persona, is_id_verified 
        FROM users WHERE phone = ?`,
       [normalizedPhone]
     );
@@ -354,16 +414,44 @@ export async function loginPhone(req, res) {
       return sendError(res, 'This account has been deactivated. Contact privacy@univaswatchdog.com for assistance.', 'ACCOUNT_DEACTIVATED', 403);
     }
 
-    const isMatch = await bcrypt.compare(password, user.password_hash);
-    if (!isMatch) {
+    // Per-account persistent brute-force lockout check (survives IP rotation & restarts)
+    const remainingLockSec = getRemainingLockSeconds(user);
+    if (remainingLockSec > 0) {
+      const mins = Math.max(1, Math.ceil(remainingLockSec / 60));
+      res.setHeader('Retry-After', remainingLockSec);
       SecurityAuditService.logFromReq(req, {
-        eventType: 'auth.login_failed',
+        eventType: 'auth.login_blocked_locked',
         severity: 'warning',
         actorUserId: user.id,
-        details: { reason: 'invalid_password', phone_suffix: normalizedPhone.slice(-4) }
+        details: { retry_after_seconds: remainingLockSec, phone_suffix: normalizedPhone.slice(-4) }
       });
+      return sendError(
+        res,
+        `Too many incorrect password attempts. This account is temporarily locked for ${mins} minute${mins === 1 ? '' : 's'}. Wait or reset your password via SMS OTP.`,
+        'ACCOUNT_LOCKED',
+        423,
+        { retry_after_seconds: remainingLockSec }
+      );
+    }
+
+    const isMatch = await bcrypt.compare(password, user.password_hash);
+    if (!isMatch) {
+      const failResult = await recordFailedPasswordAttempt(req, user, { phone_suffix: normalizedPhone.slice(-4) });
+      if (failResult.locked) {
+        res.setHeader('Retry-After', failResult.retryAfterSeconds);
+        return sendError(
+          res,
+          `Too many incorrect password attempts. This account is temporarily locked for ${ACCOUNT_LOCKOUT_MINUTES} minutes. Wait or reset your password via SMS OTP.`,
+          'ACCOUNT_LOCKED',
+          423,
+          { retry_after_seconds: failResult.retryAfterSeconds }
+        );
+      }
       return sendError(res, 'Invalid phone number or password.', 'INVALID_CREDENTIALS', 401);
     }
+
+    // Valid password — reset any prior failed attempt counter
+    await clearFailedPasswordAttempts(user);
 
     // Retrieve user's business memberships
     const [memberships] = await pool.query(
@@ -486,8 +574,8 @@ export async function login(req, res) {
   try {
     const [users] = await pool.query(
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
-              phone_verified_at, nin_hash, kyc_tier, is_active, token_version, country_code, default_currency, 
-              active_persona, is_id_verified 
+              phone_verified_at, nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
+              country_code, default_currency, active_persona, is_id_verified 
        FROM users WHERE email = ?`,
       [normalizedEmail]
     );
@@ -500,10 +588,37 @@ export async function login(req, res) {
     if (user.is_active === 0 || user.is_active === false) {
       return sendError(res, 'This account has been deactivated. Contact privacy@univaswatchdog.com for assistance.', 'ACCOUNT_DEACTIVATED', 403);
     }
+
+    const remainingLockSec = getRemainingLockSeconds(user);
+    if (remainingLockSec > 0) {
+      const mins = Math.max(1, Math.ceil(remainingLockSec / 60));
+      res.setHeader('Retry-After', remainingLockSec);
+      return sendError(
+        res,
+        `Too many incorrect password attempts. This account is temporarily locked for ${mins} minute${mins === 1 ? '' : 's'}.`,
+        'ACCOUNT_LOCKED',
+        423,
+        { retry_after_seconds: remainingLockSec }
+      );
+    }
+
     const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
+      const failResult = await recordFailedPasswordAttempt(req, user, { channel: 'email_login' });
+      if (failResult.locked) {
+        res.setHeader('Retry-After', failResult.retryAfterSeconds);
+        return sendError(
+          res,
+          `Too many incorrect password attempts. This account is temporarily locked for ${ACCOUNT_LOCKOUT_MINUTES} minutes.`,
+          'ACCOUNT_LOCKED',
+          423,
+          { retry_after_seconds: failResult.retryAfterSeconds }
+        );
+      }
       return sendError(res, 'Invalid credentials', 'INVALID_CREDENTIALS', 401);
     }
+
+    await clearFailedPasswordAttempts(user);
 
     const [memberships] = await pool.query(
       `SELECT b.*, bm.role FROM business_members bm
@@ -1008,9 +1123,22 @@ export async function forgotPasswordReset(req, res) {
 
     const newHash = await bcrypt.hash(new_password, BCRYPT_ROUNDS);
     await pool.query(
-      'UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE phone = ?',
+      `UPDATE users
+       SET password_hash = ?,
+           token_version = COALESCE(token_version, 1) + 1,
+           failed_login_attempts = 0,
+           locked_until = NULL,
+           updated_at = NOW()
+       WHERE phone = ?`,
       [newHash, normalizedPhone]
     );
+
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'auth.password_reset',
+      severity: 'info',
+      actorUserId: users[0].id,
+      details: { cleared_lockout: true }
+    });
 
     return sendSuccess(res, {
       success: true,
