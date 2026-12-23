@@ -3,6 +3,7 @@ import pool, { getConnection } from '../config/db.js';
 import storageService from '../services/storageService.js';
 import ActivityService from '../services/activityService.js';
 import { getDerivedSigningKey } from '../utils/jwt.js';
+import { assertValidFileSignature, SAFE_IMAGE_MIMES } from '../utils/fileSecurity.js';
 import { sendSuccess, sendError, AppError } from '../utils/response.js';
 
 /**
@@ -17,6 +18,10 @@ export async function uploadEvidence(req, res, next) {
     if (!req.file) {
       return sendError(res, 'No file was provided for upload', 'MISSING_FILE', 400);
     }
+
+    // Enforce binary magic-byte inspection to block spoofed HTML/SVG/JS/EXE uploads
+    const verifiedMime = assertValidFileSignature(req.file.buffer, req.file.mimetype);
+    req.file.mimetype = verifiedMime;
 
     // If obligation_id is specified, verify it belongs to this deal
     if (obligation_id) {
@@ -226,8 +231,13 @@ export async function downloadEvidence(req, res, next) {
     const evidence = rows[0];
     const stream = await storageService.getFileStream(evidence.file_path);
 
+    const safeInline = SAFE_IMAGE_MIMES.has(evidence.mime_type) || evidence.mime_type === 'application/pdf';
+    const disposition = safeInline ? 'inline' : 'attachment';
+
     res.setHeader('Content-Type', evidence.mime_type);
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(evidence.file_name)}"`);
+    res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(evidence.file_name)}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     if (stream.byteLength) {
       res.setHeader('Content-Length', stream.byteLength);
     } else if (evidence.file_size) {

@@ -6,7 +6,9 @@ import { sendSuccess, sendError } from '../utils/response.js';
 import { setAuthCookie, clearAuthCookie, AUTH_COOKIE_NAME } from '../utils/cookieHelper.js';
 import SmsService from '../services/integrations/smsService.js';
 import TrustRadarService from '../services/trustRadarService.js';
+import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
 import { storageService } from '../services/storageService.js';
+import { assertValidFileSignature } from '../utils/fileSecurity.js';
 
 const BCRYPT_ROUNDS = parseInt(process.env.BCRYPT_ROUNDS || '10', 10);
 
@@ -89,19 +91,30 @@ export async function verifyPhoneRegistration(req, res) {
     active_persona = 'buyer', 
     business_name, 
     account_type = 'individual',
-    terms_accepted
+    terms_accepted,
+    age_confirmed
   } = req.body;
 
   if (!phone) {
     return sendError(res, 'Phone number is required', 'MISSING_FIELDS', 400);
   }
 
-  // Clickwrap legal enforcement: explicitly reject registration if terms_accepted is false
-  if (terms_accepted === false) {
+  // NDPA 2023 Sections 25 & 26: Require strictly affirmative opt-in consent (silence/undefined is invalid)
+  if (terms_accepted !== true && terms_accepted !== 'true') {
     return sendError(
       res,
-      'You must accept the Watchdog Terms of Service and Privacy Policy to create an account.',
+      'You must explicitly accept the Watchdog Terms of Service and Privacy Policy (NDPA 2023) to create an account.',
       'TERMS_ACCEPTANCE_REQUIRED',
+      400
+    );
+  }
+
+  // NDPA 2023 Section 31: Reject minors explicitly
+  if (age_confirmed === false || age_confirmed === 'false') {
+    return sendError(
+      res,
+      'You must be at least 18 years old to create a Watchdog account.',
+      'AGE_REQUIREMENT_NOT_MET',
       400
     );
   }
@@ -154,7 +167,7 @@ export async function verifyPhoneRegistration(req, res) {
         country_code, default_currency, active_persona, is_id_verified,
         phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version, terms_accepted_ip,
         kyc_tier, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, NOW(), NOW(), NOW(), '2.0', ?, 'tier_1', NOW(), NOW())`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, NOW(), NOW(), NOW(), ?, ?, 'tier_1', NOW(), NOW())`,
       [
         userId, 
         assignedEmail, 
@@ -165,6 +178,7 @@ export async function verifyPhoneRegistration(req, res) {
         normalizedCountry,
         normalizedCurrency,
         normalizedPersona,
+        CURRENT_POLICY_VERSION,
         termsAcceptedIp
       ]
     );
@@ -220,6 +234,29 @@ export async function verifyPhoneRegistration(req, res) {
          AND status = 'pending'`,
       [normalizedPhone, cleanRawPhone]
     );
+
+    // Record immutable NDPA 2023 consent ledger entries for Terms/Privacy & 18+ age attestation
+    const regUserAgent = req.headers['user-agent'] || null;
+    await NdpaService.recordConsent({
+      userId,
+      consentType: 'terms_privacy',
+      status: 'granted',
+      policyVersion: CURRENT_POLICY_VERSION,
+      consentText: `Accepted Watchdog Terms of Service & Privacy Policy v${CURRENT_POLICY_VERSION}`,
+      ipAddress: termsAcceptedIp,
+      userAgent: regUserAgent,
+      conn
+    });
+    await NdpaService.recordConsent({
+      userId,
+      consentType: 'age_attestation',
+      status: 'granted',
+      policyVersion: CURRENT_POLICY_VERSION,
+      consentText: 'Confirmed user is 18 years of age or older (NDPA Section 31)',
+      ipAddress: termsAcceptedIp,
+      userAgent: regUserAgent,
+      conn
+    });
 
     await conn.commit();
 
@@ -578,14 +615,15 @@ export async function register(req, res) {
     const userFullName = String(full_name).trim();
 
     // Security: NEVER auto-grant KYC/ID/biometric/bank verification on account registration.
+    const regIp = req.ip || null;
     await conn.query(
       `INSERT INTO users (
         id, email, password_hash, full_name, account_type, phone,
         country_code, default_currency, active_persona, is_id_verified,
-        phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version,
+        phone_verified_at, terms_accepted_at, privacy_accepted_at, terms_version, terms_accepted_ip,
         is_biometric_verified, kyc_tier, token_version, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'NG', 'NGN', 'buyer', FALSE, NULL, NOW(), NOW(), '2.0', FALSE, 'tier_1', 1, NOW(), NOW())`,
-      [userId, normalizedEmail, passwordHash, userFullName, business_name ? 'corporate' : 'individual', normalizedPhone]
+      ) VALUES (?, ?, ?, ?, ?, ?, 'NG', 'NGN', 'buyer', FALSE, NULL, NOW(), NOW(), ?, ?, FALSE, 'tier_1', 1, NOW(), NOW())`,
+      [userId, normalizedEmail, passwordHash, userFullName, business_name ? 'corporate' : 'individual', normalizedPhone, CURRENT_POLICY_VERSION, regIp]
     );
 
     let businessProfile = null;
@@ -625,6 +663,29 @@ export async function register(req, res) {
         role: 'owner'
       };
     }
+
+    // Record immutable NDPA 2023 consent ledger entries for Terms/Privacy & 18+ age attestation
+    const regUserAgent = req.headers['user-agent'] || null;
+    await NdpaService.recordConsent({
+      userId,
+      consentType: 'terms_privacy',
+      status: 'granted',
+      policyVersion: CURRENT_POLICY_VERSION,
+      consentText: `Accepted Watchdog Terms of Service & Privacy Policy v${CURRENT_POLICY_VERSION}`,
+      ipAddress: regIp,
+      userAgent: regUserAgent,
+      conn
+    });
+    await NdpaService.recordConsent({
+      userId,
+      consentType: 'age_attestation',
+      status: 'granted',
+      policyVersion: CURRENT_POLICY_VERSION,
+      consentText: 'Confirmed user is 18 years of age or older (NDPA Section 31)',
+      ipAddress: regIp,
+      userAgent: regUserAgent,
+      conn
+    });
 
     await conn.commit();
 
@@ -1073,6 +1134,10 @@ export async function uploadUserAvatar(req, res) {
   }
 
   try {
+    // Validate real image magic bytes before uploading avatar to Cloudinary
+    if (req.file.buffer) {
+      assertValidFileSignature(req.file.buffer, req.file.mimetype, ['image/png', 'image/jpeg', 'image/webp']);
+    }
     const uploadResult = await storageService.saveFile(req.file, 'avatars', true);
     const avatarUrl = uploadResult.secureUrl || uploadResult.filePath;
 
@@ -1096,7 +1161,7 @@ export async function uploadUserAvatar(req, res) {
     }, 200, { message: 'Profile photo uploaded to Cloudinary successfully' });
   } catch (err) {
     console.error('[UploadUserAvatar Error]:', err);
-    return sendError(res, err.message || 'Failed uploading avatar', err.code || 'CLOUDINARY_UPLOAD_ERROR', err.status || 500);
+    return sendError(res, err.message || 'Failed uploading avatar', err.code || 'CLOUDINARY_UPLOAD_ERROR', err.statusCode || err.status || 500);
   }
 }
 
@@ -1199,36 +1264,117 @@ export async function deleteAccount(req, res) {
   }
 
   try {
-    const [users] = await pool.query('SELECT password_hash FROM users WHERE id = ?', [userId]);
+    const [users] = await pool.query(
+      'SELECT password_hash, phone, avatar_url, id_document_url, biometric_baseline_path FROM users WHERE id = ?',
+      [userId]
+    );
     if (users.length === 0) {
       return sendError(res, 'User record not found', 'USER_NOT_FOUND', 404);
     }
 
-    const isMatch = await bcrypt.compare(password, users[0].password_hash);
+    const userRow = users[0];
+    const isMatch = await bcrypt.compare(password, userRow.password_hash);
     if (!isMatch) {
       return sendError(res, 'Password is incorrect', 'INVALID_CREDENTIALS', 400);
     }
 
+    // NDPA 2023 Section 34(1)(d) True Cloud Erasure: delete sensitive verification & biometric files from Cloudinary/local storage
+    const [ownedBusinesses] = await pool.query(
+      `SELECT b.id, b.id_document_url
+       FROM businesses b
+       INNER JOIN business_members bm ON bm.business_id = b.id
+       WHERE bm.user_id = ? AND bm.role = 'owner'`,
+      [userId]
+    );
+
+    const filesToDelete = [
+      userRow.id_document_url,
+      userRow.biometric_baseline_path,
+      ...ownedBusinesses.map(b => b.id_document_url)
+    ].filter(Boolean);
+
+    let cloudFilesDeleted = 0;
+    for (const fPath of new Set(filesToDelete)) {
+      try {
+        await storageService.deleteFile(fPath);
+        cloudFilesDeleted++;
+      } catch (delErr) {
+        console.warn('[NDPA Account Erasure File Delete Warning]:', delErr.message);
+      }
+    }
+
     const timestamp = Date.now();
-    // NDPA 2023 Right to Erasure balanced with statutory contract-record retention:
-    // Deactivate account and scrub optional PII/ID artifacts while preserving bilateral deal records required by law.
+    // Scrub optional personal, biometric, and KYC artifacts while retaining pseudonymized bilateral contract records as required by law
     await pool.query(
       `UPDATE users 
        SET is_active = 0, 
            token_version = COALESCE(token_version, 1) + 1,
+           full_name = 'Deleted User',
            email = CONCAT('deleted_', ?, '@erased.univaswatchdog.com'),
            phone = CONCAT('del_', ?),
            avatar_url = NULL,
+           id_type = NULL,
            id_number = NULL,
            id_document_url = NULL,
+           id_status = 'unverified',
+           id_verified_at = NULL,
+           is_id_verified = 0,
+           nin_hash = NULL,
+           is_biometric_verified = 0,
+           biometric_confidence = NULL,
+           biometric_verified_at = NULL,
+           biometric_reference = NULL,
+           biometric_baseline_path = NULL,
+           biometric_consent_at = NULL,
            updated_at = NOW() 
        WHERE id = ?`,
       [timestamp, timestamp, userId]
     );
 
+    // Scrub KYC / bank / biometric artifacts on businesses owned by this user
+    if (ownedBusinesses.length > 0) {
+      const ownedIds = ownedBusinesses.map(b => b.id);
+      const ph = ownedIds.map(() => '?').join(',');
+      await pool.query(
+        `UPDATE businesses
+         SET id_type = NULL,
+             id_number = NULL,
+             id_document_url = NULL,
+             id_status = 'unverified',
+             id_verified_at = NULL,
+             is_biometric_verified = 0,
+             biometric_verified_at = NULL,
+             bank_name = NULL,
+             bank_code = NULL,
+             verified_account_number = NULL,
+             verified_account_name = NULL,
+             is_bank_verified = 0,
+             bank_verified_at = NULL,
+             verification_status = 'unverified',
+             updated_at = NOW()
+         WHERE id IN (${ph})`,
+        ownedIds
+      );
+    }
+
+    // Purge transient verification & OTP logs for this user
+    await pool.query('DELETE FROM dojah_audit_logs WHERE user_id = ?', [userId]).catch(() => {});
+    await pool.query('DELETE FROM bank_verification_logs WHERE user_id = ?', [userId]).catch(() => {});
+    if (userRow.phone) {
+      await pool.query('DELETE FROM otp_verifications WHERE phone = ?', [userRow.phone]).catch(() => {});
+    }
+
+    await NdpaService.logDsar({
+      userId,
+      requestType: 'account_erasure',
+      details: { cloud_files_deleted: cloudFilesDeleted, businesses_scrubbed: ownedBusinesses.length },
+      ipAddress: req.ip || null
+    });
+
     clearAuthCookie(res);
     return sendSuccess(res, {
-      message: 'Account deactivated and personal verification artifacts scrubbed. Sealed bilateral deal records are retained strictly for evidentiary integrity as required by law.'
+      cloud_files_deleted: cloudFilesDeleted,
+      message: 'Account deactivated and personal/biometric verification artifacts erased. Sealed bilateral deal records are retained strictly for evidentiary integrity as required by law.'
     }, 200);
   } catch (err) {
     console.error('[DeleteAccount Error]:', err);
@@ -1237,9 +1383,48 @@ export async function deleteAccount(req, res) {
 }
 
 /**
+ * GET /api/v1/auth/consents
+ * Returns authenticated user's NDPA 2023 consent history
+ */
+export async function getUserConsents(req, res) {
+  try {
+    const consents = await NdpaService.listUserConsents(req.userId);
+    return sendSuccess(res, {
+      policy_version: CURRENT_POLICY_VERSION,
+      consents
+    });
+  } catch (err) {
+    console.error('[GetUserConsents Error]:', err);
+    return sendError(res, 'Failed fetching consent records', 'INTERNAL_ERROR', 500);
+  }
+}
+
+/**
+ * POST /api/v1/auth/consents/withdraw
+ * NDPA 2023 Section 26(4) — Self-service withdrawal of biometric or Government ID consent
+ */
+export async function withdrawUserConsent(req, res) {
+  try {
+    const { consent_type } = req.body;
+    if (!consent_type) {
+      return sendError(res, "Field 'consent_type' is required ('biometric_liveness' or 'government_id').", 'MISSING_CONSENT_TYPE', 400);
+    }
+    const result = await NdpaService.withdrawConsent({
+      userId: req.userId,
+      consentType: String(consent_type).trim(),
+      ipAddress: req.ip || null,
+      userAgent: req.headers['user-agent'] || null
+    });
+    return sendSuccess(res, result, 200);
+  } catch (err) {
+    console.error('[WithdrawConsent Error]:', err);
+    return sendError(res, err.message || 'Failed withdrawing consent', err.code || 'INTERNAL_ERROR', err.statusCode || err.status || 500);
+  }
+}
+
+/**
  * GET /api/v1/auth/data-export
- * NDPA 2023 Sections 34 & 38 — Right of Access & Data Portability
- * Returns a structured, masked JSON export of the authenticated user's personal & deal records.
+ * NDPA 2023 Sections 34 & 38 — Complete Right of Access & Data Portability Export
  */
 export async function exportUserData(req, res) {
   const userId = req.userId;
@@ -1267,27 +1452,109 @@ export async function exportUserData(req, res) {
 
     const bizIds = businesses.map(b => b.id);
     let deals = [];
+    let messages = [];
+    let payments = [];
+    let deliveries = [];
+    let disputes = [];
+    let evidenceMetadata = [];
+    let reviews = [];
+
     if (bizIds.length > 0) {
       const placeholders = bizIds.map(() => '?').join(',');
       const [dealRows] = await pool.query(
-        `SELECT id, reference_no, title, amount, currency, status, creator_role, current_version, created_at, updated_at
+        `SELECT id, reference_no, title, deal_type, amount, currency, status, creator_role, current_version, created_at, updated_at
          FROM deals
          WHERE creator_business_id IN (${placeholders}) OR counterparty_business_id IN (${placeholders})
          ORDER BY created_at DESC`,
         [...bizIds, ...bizIds]
       );
       deals = dealRows;
+
+      const dealIds = deals.map(d => d.id);
+      if (dealIds.length > 0) {
+        const dph = dealIds.map(() => '?').join(',');
+        const [msgRows] = await pool.query(
+          `SELECT id, deal_id, sender_user_id, sender_business_id, message_text, created_at
+           FROM deal_messages
+           WHERE deal_id IN (${dph}) AND sender_user_id = ?
+           ORDER BY created_at ASC`,
+          [...dealIds, userId]
+        ).catch(() => [[]]);
+        messages = msgRows;
+
+        const [pmtRows] = await pool.query(
+          `SELECT id, deal_id, reported_amount, currency, payment_method, payment_type, installment_label, reference_no, status, created_at
+           FROM payment_records
+           WHERE deal_id IN (${dph})
+           ORDER BY created_at DESC`,
+          dealIds
+        ).catch(() => [[]]);
+        payments = pmtRows;
+
+        const [delRows] = await pool.query(
+          `SELECT id, deal_id, delivery_reference, status, dispatch_date, receipt_date, seller_confirmed_at, buyer_confirmed_at, created_at
+           FROM delivery_records
+           WHERE deal_id IN (${dph})
+           ORDER BY created_at DESC`,
+          dealIds
+        ).catch(() => [[]]);
+        deliveries = delRows;
+
+        const [dispRows] = await pool.query(
+          `SELECT id, deal_id, category, description, status, resolution_terms, resolved_at, created_at
+           FROM disputes
+           WHERE deal_id IN (${dph})
+           ORDER BY created_at DESC`,
+          dealIds
+        ).catch(() => [[]]);
+        disputes = dispRows;
+
+        const [evRows] = await pool.query(
+          `SELECT id, deal_id, file_name, file_size, mime_type, notes, created_at
+           FROM evidence_records
+           WHERE deal_id IN (${dph}) AND submitted_by_user_id = ?
+           ORDER BY created_at DESC`,
+          [...dealIds, userId]
+        ).catch(() => [[]]);
+        evidenceMetadata = evRows;
+
+        const [revRows] = await pool.query(
+          `SELECT id, deal_id, rating, comment, created_at
+           FROM deal_reviews
+           WHERE deal_id IN (${dph}) AND reviewer_business_id IN (${placeholders})
+           ORDER BY created_at DESC`,
+          [...dealIds, ...bizIds]
+        ).catch(() => [[]]);
+        reviews = revRows;
+      }
     }
+
+    const consents = await NdpaService.listUserConsents(userId).catch(() => []);
+
+    await NdpaService.logDsar({
+      userId,
+      requestType: 'data_export',
+      details: { deals_count: deals.length, messages_count: messages.length, consents_count: consents.length },
+      ipAddress: req.ip || null
+    });
 
     return sendSuccess(res, {
       export_format: 'NDPA_2023_DATA_PORTABILITY_EXPORT',
+      policy_version: CURRENT_POLICY_VERSION,
       exported_at: new Date().toISOString(),
       controller: 'Watchdog by Univasos',
       privacy_contact: 'privacy@univaswatchdog.com',
       profile: userRows[0],
+      consents,
       businesses,
       deals_count: deals.length,
-      deals
+      deals,
+      messages,
+      payments,
+      deliveries,
+      disputes,
+      evidence_metadata: evidenceMetadata,
+      reviews
     });
   } catch (err) {
     console.error('[ExportUserData Error]:', err);

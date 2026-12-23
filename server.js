@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import app from './src/app.js';
 import { testConnection, closePool } from './src/config/db.js';
 import { runUp } from './src/migrations/runner.js';
+import { startRetentionScheduler, stopRetentionScheduler } from './src/services/retentionService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,9 +34,13 @@ async function startServer() {
       console.log('======================================================');
     });
 
+    // 4. Start NDPA 2023 automated storage-limitation retention cleanup scheduler
+    startRetentionScheduler();
+
     // Graceful shutdown
     const handleShutdown = async (signal) => {
       console.log(`\n[Shutdown] Received ${signal}. Gracefully shutting down HTTP server...`);
+      stopRetentionScheduler();
       server.close(async () => {
         try {
           await closePool();

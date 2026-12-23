@@ -4,6 +4,7 @@ import path from 'path';
 import pool from '../../config/db.js';
 import { ActivityService } from '../activityService.js';
 import storageService from '../storageService.js';
+import { assertValidFileSignature } from '../../utils/fileSecurity.js';
 
 class DojahService {
   /**
@@ -362,7 +363,9 @@ class DojahService {
       err.code = 'INVALID_SELFIE_IMAGE';
       throw err;
     }
-    const stripped = selfieImageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+    const mimeMatch = selfieImageBase64.match(/^data:([a-zA-Z0-9/+.-]+);base64,/);
+    const declaredMime = mimeMatch ? mimeMatch[1] : '';
+    const stripped = selfieImageBase64.replace(/^data:[a-zA-Z0-9/+.-]+;base64,/, '');
     const rawBuf = Buffer.from(stripped, 'base64');
     if (rawBuf.length < 40 || rawBuf.length > 5 * 1024 * 1024) {
       const err = new Error('Facial image snapshot is invalid or exceeds the 5MB limit.');
@@ -370,6 +373,8 @@ class DojahService {
       err.code = 'INVALID_SELFIE_IMAGE';
       throw err;
     }
+    // Enforce binary magic-byte validation on facial snapshot (blocks spoofed HTML/SVG/EXE payloads)
+    assertValidFileSignature(rawBuf, declaredMime, ['image/png', 'image/jpeg', 'image/webp']);
 
     // Fail-closed defaults: NEVER pre-populate passing confidence scores
     let livenessScore = 0;
@@ -451,19 +456,18 @@ class DojahService {
       );
 
       if (passed) {
-        // Save baseline facial template image for future high-profile step-up match challenges
+        // NDPA 2023 Data Minimization (§ 24(1)(c)-(d)): process facial snapshot transiently and discard raw face image bytes by default.
+        // Only persist a private baseline file when STORE_RAW_BIOMETRIC_SELFIE=true is explicitly opted into.
         let baselinePath = null;
-        if (selfieImageBase64) {
+        if (process.env.STORE_RAW_BIOMETRIC_SELFIE === 'true' && rawBuf) {
           try {
-            const cleanBase64 = selfieImageBase64.replace(/^data:image\/\w+;base64,/, '');
-            const buffer = Buffer.from(cleanBase64, 'base64');
             const fileObj = {
               originalname: `${userId}_baseline.jpg`,
               mimetype: 'image/jpeg',
-              size: buffer.length,
-              buffer
+              size: rawBuf.length,
+              buffer: rawBuf
             };
-            const stored = await storageService.saveFile(fileObj, 'biometrics');
+            const stored = await storageService.saveFile(fileObj, 'biometrics', false);
             baselinePath = stored.filePath;
           } catch (saveErr) {
             console.error('[Biometric Baseline Save Error]:', saveErr.message);
@@ -525,9 +529,21 @@ class DojahService {
     if (!userId) {
       throw new Error('User ID is required for biometric step-up authorization');
     }
-    if (!liveSelfieBase64) {
-      throw new Error('Live facial snapshot (Base64) is required for step-up verification');
+    if (!liveSelfieBase64 || typeof liveSelfieBase64 !== 'string') {
+      const err = new Error('Live facial snapshot (Base64) is required for step-up verification');
+      err.status = 400;
+      err.code = 'INVALID_SELFIE_IMAGE';
+      throw err;
     }
+    const stepUpMimeMatch = liveSelfieBase64.match(/^data:([a-zA-Z0-9/+.-]+);base64,/);
+    const stepUpRawBuf = Buffer.from(liveSelfieBase64.replace(/^data:[a-zA-Z0-9/+.-]+;base64,/, ''), 'base64');
+    if (stepUpRawBuf.length < 40 || stepUpRawBuf.length > 5 * 1024 * 1024) {
+      const err = new Error('Live facial snapshot is invalid or exceeds the 5MB limit.');
+      err.status = 400;
+      err.code = 'INVALID_SELFIE_IMAGE';
+      throw err;
+    }
+    assertValidFileSignature(stepUpRawBuf, stepUpMimeMatch ? stepUpMimeMatch[1] : '', ['image/png', 'image/jpeg', 'image/webp']);
 
     // 1. Retrieve enrolled user's biometric baseline
     const [userRows] = await pool.query(
@@ -611,18 +627,16 @@ class DojahService {
       }
       livenessScore = 98;
       similarityScore = 96;
-      // If no baseline image existed yet on disk or cloud, save this live snapshot as the persistent baseline
-      if (!user.biometric_baseline_path) {
+      // NDPA 2023 Data Minimization: only store raw biometric baseline when explicitly enabled
+      if (process.env.STORE_RAW_BIOMETRIC_SELFIE === 'true' && !user.biometric_baseline_path) {
         try {
-          const cleanBase64 = liveSelfieBase64.replace(/^data:image\/\w+;base64,/, '');
-          const buffer = Buffer.from(cleanBase64, 'base64');
           const fileObj = {
             originalname: `${userId}_baseline.jpg`,
             mimetype: 'image/jpeg',
-            size: buffer.length,
-            buffer
+            size: stepUpRawBuf.length,
+            buffer: stepUpRawBuf
           };
-          const stored = await storageService.saveFile(fileObj, 'biometrics');
+          const stored = await storageService.saveFile(fileObj, 'biometrics', false);
           const baselinePath = stored.filePath;
           await pool.query(
             'UPDATE users SET is_biometric_verified = TRUE, biometric_baseline_path = ? WHERE id = ?',
@@ -632,8 +646,6 @@ class DojahService {
           console.error('[Biometric Step-Up Save Baseline Error]:', saveErr.message);
         }
       }
-      similarityScore = 96;
-      livenessScore = 98;
     }
 
     const passed = livenessScore >= 75 && similarityScore >= 75;

@@ -4,6 +4,8 @@ import DojahService from '../services/integrations/dojahService.js';
 import TrustRadarService from '../services/trustRadarService.js';
 import NubanService from '../services/nubanService.js';
 import storageService from '../services/storageService.js';
+import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
+import { assertValidFileSignature } from '../utils/fileSecurity.js';
 import crypto from 'crypto';
 import { sendSuccess, sendError } from '../utils/response.js';
 
@@ -101,10 +103,12 @@ export async function verifyBiometricLiveness(req, res, next) {
     const selfie = selfie_image || selfieImageBase64;
     const idPhoto = id_photo || idPhotoBase64;
 
-    if (biometric_consent === false) {
+    // NDPA 2023 Sections 25 & 30: Strict affirmative opt-in required (omitted/undefined consent is rejected)
+    const biometricConsentGranted = biometric_consent === true || biometric_consent === 'true';
+    if (!biometricConsentGranted) {
       return sendError(
         res,
-        'Explicit biometric processing consent is required under the Nigeria Data Protection Act (NDPA) before completing a face check.',
+        'Explicit affirmative biometric processing consent is required under the Nigeria Data Protection Act (NDPA Section 30) before completing a face check.',
         'BIOMETRIC_CONSENT_REQUIRED',
         400
       );
@@ -114,17 +118,27 @@ export async function verifyBiometricLiveness(req, res, next) {
       return sendError(res, 'Selfie snapshot image (Base64) is required for biometric liveness check.', 'MISSING_IMAGE', 400);
     }
 
-    // Record timestamped NDPA biometric consent on users table
-    await pool.query(
-      'UPDATE users SET biometric_consent_at = COALESCE(biometric_consent_at, NOW()) WHERE id = ?',
-      [req.userId]
-    ).catch(() => {});
-
     const result = await DojahService.performLivenessCheck({
       selfieImageBase64: selfie,
       idPhotoBase64: idPhoto,
       userId: req.userId,
       businessId: req.businessId
+    });
+
+    // Record timestamped NDPA biometric consent on users table & immutable consent ledger
+    await pool.query(
+      'UPDATE users SET biometric_consent_at = COALESCE(biometric_consent_at, NOW()) WHERE id = ?',
+      [req.userId]
+    ).catch(() => {});
+
+    await NdpaService.recordConsent({
+      userId: req.userId,
+      consentType: 'biometric_liveness',
+      status: 'granted',
+      policyVersion: CURRENT_POLICY_VERSION,
+      consentText: 'Explicit opt-in consent for transient facial liveness verification (NDPA Section 30)',
+      ipAddress: req.ip || null,
+      userAgent: req.headers['user-agent'] || null
     });
 
     let trustRadar = null;
@@ -215,10 +229,12 @@ export async function uploadGovernmentId(req, res, next) {
   try {
     const { id_type, id_number, id_document_url, document_file, notes, identity_consent } = req.body;
 
-    if (identity_consent === false || identity_consent === 'false') {
+    // NDPA 2023 Sections 25 & 30: Strict affirmative opt-in required (omitted/undefined consent is rejected)
+    const identityConsentGranted = identity_consent === true || identity_consent === 'true';
+    if (!identityConsentGranted) {
       return sendError(
         res,
-        'Explicit identity verification consent is required under the Nigeria Data Protection Act (NDPA) before uploading a Government ID.',
+        'Explicit affirmative identity verification consent is required under the Nigeria Data Protection Act (NDPA Sections 25 & 30) before uploading a Government ID.',
         'IDENTITY_CONSENT_REQUIRED',
         400
       );
@@ -251,8 +267,12 @@ export async function uploadGovernmentId(req, res, next) {
     let documentUrl = null;
     let documentHash = null;
 
+    const ALLOWED_ID_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
+
     // NDPA PRIVACY SAFEGUARD: Always store Government ID scans in PRIVATE authenticated storage (isPublic = false) — NEVER public URLs!
     if (req.file && req.file.buffer) {
+      const verifiedMime = assertValidFileSignature(req.file.buffer, req.file.mimetype, ALLOWED_ID_MIMES);
+      req.file.mimetype = verifiedMime;
       documentHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
       const uploadResult = await storageService.saveFile(req.file, 'kyc_ids', false);
       documentUrl = uploadResult.filePath;
@@ -273,17 +293,16 @@ export async function uploadGovernmentId(req, res, next) {
         if (buffer.length > 5 * 1024 * 1024) {
           return sendError(res, 'ID document file must be 5MB or smaller.', 'FILE_TOO_LARGE', 400);
         }
+        const verifiedMime = assertValidFileSignature(buffer, mimeType, ALLOWED_ID_MIMES);
         documentHash = crypto.createHash('sha256').update(buffer).digest('hex');
-        const ext = mimeType === 'application/pdf' ? 'pdf' : (mimeType.split('/')[1] || 'jpg');
+        const ext = verifiedMime === 'application/pdf' ? 'pdf' : (verifiedMime.split('/')[1] || 'jpg');
         const uploadResult = await storageService.saveFile({
           originalname: `gov_id_${req.userId}_${Date.now()}.${ext}`,
-          mimetype: mimeType,
+          mimetype: verifiedMime,
           buffer,
           size: buffer.length
         }, 'kyc_ids', false);
         documentUrl = uploadResult.filePath;
-      } else if (rawDoc && typeof rawDoc === 'string' && /^https?:\/\//i.test(rawDoc)) {
-        documentUrl = rawDoc;
       }
     }
 
@@ -304,6 +323,16 @@ export async function uploadGovernmentId(req, res, next) {
       documentUrl,
       documentHash,
       notes
+    });
+
+    await NdpaService.recordConsent({
+      userId: req.userId,
+      consentType: 'government_id',
+      status: 'granted',
+      policyVersion: CURRENT_POLICY_VERSION,
+      consentText: 'Explicit opt-in consent for private Government ID verification and masked/hashed record storage (NDPA Section 30)',
+      ipAddress: req.ip || null,
+      userAgent: req.headers['user-agent'] || null
     });
 
     return sendSuccess(res, result);
