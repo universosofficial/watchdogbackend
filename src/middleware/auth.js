@@ -25,7 +25,7 @@ export async function authenticate(req, res, next) {
     if (!token) {
       return sendError(
         res,
-        'Authorization token is missing. Please sign in or provide an API Key.',
+        'Please sign in to continue.',
         'UNAUTHORIZED',
         401
       );
@@ -52,9 +52,9 @@ export async function authenticate(req, res, next) {
       decoded = verifyToken(token);
     } catch (err) {
       if (err.name === 'TokenExpiredError') {
-        return sendError(res, 'Authentication token has expired', 'TOKEN_EXPIRED', 401);
+        return sendError(res, 'Your session timed out. Please sign in again.', 'TOKEN_EXPIRED', 401);
       }
-      return sendError(res, 'Invalid authentication token', 'TOKEN_INVALID', 401);
+      return sendError(res, 'Please sign in again.', 'TOKEN_INVALID', 401);
     }
 
     // Verify user exists, is active, and token version matches (immediate revocation support)
@@ -64,7 +64,7 @@ export async function authenticate(req, res, next) {
     );
 
     if (users.length === 0) {
-      return sendError(res, 'User record associated with this token does not exist', 'USER_NOT_FOUND', 401);
+      return sendError(res, 'Account not found. Please sign in again.', 'USER_NOT_FOUND', 401);
     }
 
     if (users[0].is_active === 0 || users[0].is_active === false) {
@@ -76,7 +76,7 @@ export async function authenticate(req, res, next) {
     if ((tokenTv !== null && tokenTv !== currentTokenVersion) || (tokenTv === null && currentTokenVersion > 1)) {
       return sendError(
         res,
-        'Your session has been signed out or invalidated. Please sign in again.',
+        'You were signed out. Please sign in again.',
         'TOKEN_REVOKED',
         401
       );
@@ -147,7 +147,7 @@ export function requirePlatformAdmin(req, res, next) {
   if (!req.user || !isUserPlatformAdmin(req.user)) {
     return sendError(
       res,
-      'Access denied. Platform compliance administrator privileges are required.',
+      'Only approved Watchdog admins can access this.',
       'ADMIN_ACCESS_REQUIRED',
       403
     );

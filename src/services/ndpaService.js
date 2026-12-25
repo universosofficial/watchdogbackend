@@ -213,7 +213,7 @@ export class NdpaService {
       consent_type: consentType,
       status: 'withdrawn',
       deleted_files: deletedFiles,
-      message: `Your ${consentType === 'biometric_liveness' ? 'biometric face-check' : 'Government ID'} consent has been withdrawn and associated verification artifacts have been deleted.`
+      message: `Your ${consentType === 'biometric_liveness' ? 'face check' : 'Government ID'} has been removed and deleted from Watchdog.`
     };
   }
 }

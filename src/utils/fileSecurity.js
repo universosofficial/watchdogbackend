@@ -85,7 +85,7 @@ export function assertValidFileSignature(
 
   if (!detected || !allowedMimes.includes(detected)) {
     throw new AppError(
-      'Uploaded file failed binary signature verification. Please upload a genuine PNG, JPG, WebP, PDF, or Word file.',
+      'This file does not look like a real photo, PDF, or Word document. Please choose a valid file and try again.',
       400,
       'INVALID_FILE_SIGNATURE'
     );
@@ -97,7 +97,7 @@ export function assertValidFileSignature(
     const bothImages = normalizedDeclared.startsWith('image/') && detected.startsWith('image/');
     if (!bothImages) {
       throw new AppError(
-        `File content (${detected}) does not match declared file type (${normalizedDeclared}).`,
+        'This file does not match its file type. Please upload a clean photo or PDF.',
         400,
         'MIME_SIGNATURE_MISMATCH'
       );

@@ -26,7 +26,7 @@ export const globalRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
-    'Too many API requests. Please slow down and try again shortly.',
+    'Too many requests right now. Please pause for a moment and try again.',
     'GLOBAL_RATE_LIMIT_EXCEEDED'
   )
 });
@@ -40,7 +40,7 @@ export const authRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
-    'Too many authentication attempts. Please try again after 15 minutes.',
+    'Too many sign-in tries. Please wait 15 minutes and try again.',
     'AUTH_RATE_LIMIT_EXCEEDED'
   )
 });
@@ -54,7 +54,7 @@ export const otpRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
-    'Too many verification code requests. Please wait 15 minutes before requesting a new code.',
+    'Too many SMS code requests. Please wait 15 minutes before asking for another code.',
     'OTP_RATE_LIMIT_EXCEEDED'
   )
 });
@@ -68,7 +68,7 @@ export const biometricRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
-    'Too many biometric verification attempts. Please wait 15 minutes before re-authenticating.',
+    'Too many face-check tries. Please wait 15 minutes and try again.',
     'BIOMETRIC_RATE_LIMIT_EXCEEDED'
   )
 });
@@ -82,7 +82,7 @@ export const financialRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: createRateLimitHandler(
-    'Transaction rate threshold exceeded. Please try again in a few moments.',
+    'Too many deal updates too quickly. Please wait a moment and try again.',
     'TRANSACTION_RATE_LIMIT_EXCEEDED'
   )
 });

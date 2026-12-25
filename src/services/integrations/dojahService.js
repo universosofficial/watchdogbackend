@@ -358,7 +358,7 @@ class DojahService {
 
     // Validate image payload strictly before attempting biometric processing
     if (!selfieImageBase64 || typeof selfieImageBase64 !== 'string') {
-      const err = new Error('A valid facial image snapshot is required for liveness verification.');
+      const err = new Error('Please take a clear photo of your face first.');
       err.status = 400;
       err.code = 'INVALID_SELFIE_IMAGE';
       throw err;
@@ -368,7 +368,7 @@ class DojahService {
     const stripped = selfieImageBase64.replace(/^data:[a-zA-Z0-9/+.-]+;base64,/, '');
     const rawBuf = Buffer.from(stripped, 'base64');
     if (rawBuf.length < 40 || rawBuf.length > 5 * 1024 * 1024) {
-      const err = new Error('Facial image snapshot is invalid or exceeds the 5MB limit.');
+      const err = new Error('Your face photo is too large or unreadable (must be under 5MB).');
       err.status = 400;
       err.code = 'INVALID_SELFIE_IMAGE';
       throw err;
@@ -414,7 +414,7 @@ class DojahService {
         const data = await response.json().catch(() => null);
         if (!response.ok || !data?.entity) {
           console.error('[Dojah Biometrics Rejected/Failed]:', response.status, data);
-          const err = new Error('Biometric liveness provider could not verify your face. Please retry in good lighting.');
+          const err = new Error('We could not verify your face. Please try again in brighter light.');
           err.status = 502;
           err.code = 'BIOMETRIC_VERIFICATION_FAILED';
           throw err;

@@ -105,11 +105,11 @@ export class NubanService {
     const cleanBankCode = String(bankCode || '').trim();
 
     if (!cleanAccount || cleanAccount.length !== 10 || !/^\d{10}$/.test(cleanAccount)) {
-      throw new AppError('Invalid account number. NUBAN must be exactly 10 numeric digits.', 400, 'INVALID_ACCOUNT_NUMBER');
+      throw new AppError('Bank account number must be exactly 10 digits.', 400, 'INVALID_ACCOUNT_NUMBER');
     }
 
     if (!cleanBankCode) {
-      throw new AppError('Bank code is required.', 400, 'INVALID_BANK_CODE');
+      throw new AppError('Please choose your bank.', 400, 'INVALID_BANK_CODE');
     }
 
     const banks = await this.getSupportedBanks();
@@ -134,7 +134,7 @@ export class NubanService {
     // Fail closed in production when Paystack key is not configured (never return fake auto-matching names!)
     if (!hasPaystackKey && process.env.NODE_ENV === 'production' && process.env.USE_MOCK_VERIFICATION !== 'true') {
       throw new AppError(
-        'Instant CBN bank-name lookup is not active yet. Upload your Government ID and our compliance team will review and approve it shortly.',
+        'Instant bank account name check is not active yet. Upload your Government ID and our team will review and approve it shortly.',
         503,
         'NUBAN_PROVIDER_UNCONFIGURED'
       );
@@ -271,7 +271,7 @@ export class NubanService {
       );
 
       throw new AppError(
-        `Account Name Mismatch: The legal name on this bank account ("${resolvedName}") does not match your registered profile name ("${user.full_name}" / "${business.name}"). Third-party or money mule accounts are strictly prohibited.`,
+        `Bank name does not match: The name on this bank account ("${resolvedName}") does not match your Watchdog profile name ("${user.full_name}" / "${business.name}"). Please use your own bank account.`,
         400,
         'BENEFICIARY_NAME_MISMATCH'
       );
@@ -327,7 +327,7 @@ export class NubanService {
 
     return {
       success: true,
-      message: 'Bank account verified and anchored successfully.',
+      message: 'Bank account matched! You are now verified.',
       bank_anchor: {
         bank_name: finalBankName,
         bank_code: bankCode,

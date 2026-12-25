@@ -38,7 +38,7 @@ export function globalErrorHandler(err, req, res, next) {
 
   // Handle MySQL Duplicate Key Entry (e.g., unique email or reference)
   if (err.code === 'ER_DUP_ENTRY') {
-    return sendError(res, 'A record with that unique identifier already exists', 'CONFLICT', 409);
+    return sendError(res, 'This record already exists.', 'CONFLICT', 409);
   }
 
   // Handle operational AppError
@@ -54,7 +54,7 @@ export function globalErrorHandler(err, req, res, next) {
 
   // Fallback for unhandled unexpected exceptions
   const message = process.env.NODE_ENV === 'production'
-    ? 'An unexpected internal server error occurred'
+    ? 'Something went wrong on our side. Please try again in a moment.'
     : err.message;
 
   return sendError(res, message, 'INTERNAL_SERVER_ERROR', 500);

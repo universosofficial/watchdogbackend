@@ -165,7 +165,7 @@ export async function verifyPhoneRegistration(req, res) {
   if (terms_accepted !== true && terms_accepted !== 'true') {
     return sendError(
       res,
-      'You must explicitly accept the Watchdog Terms of Service and Privacy Policy (NDPA 2023) to create an account.',
+      'Please tick the box to accept the Terms of Service and Privacy Policy before creating an account.',
       'TERMS_ACCEPTANCE_REQUIRED',
       400
     );
@@ -428,7 +428,7 @@ export async function loginPhone(req, res) {
       });
       return sendError(
         res,
-        `Too many incorrect password attempts. This account is temporarily locked for ${mins} minute${mins === 1 ? '' : 's'}. Wait or reset your password via SMS OTP.`,
+        `Too many wrong password tries. Your account is locked for ${mins} minute${mins === 1 ? '' : 's'}. Please wait or tap Forgot password to reset it by SMS.`,
         'ACCOUNT_LOCKED',
         423,
         { retry_after_seconds: remainingLockSec }
@@ -442,7 +442,7 @@ export async function loginPhone(req, res) {
         res.setHeader('Retry-After', failResult.retryAfterSeconds);
         return sendError(
           res,
-          `Too many incorrect password attempts. This account is temporarily locked for ${ACCOUNT_LOCKOUT_MINUTES} minutes. Wait or reset your password via SMS OTP.`,
+          `Too many wrong password tries. Your account is locked for ${ACCOUNT_LOCKOUT_MINUTES} minutes. Please wait or tap Forgot password to reset it by SMS.`,
           'ACCOUNT_LOCKED',
           423,
           { retry_after_seconds: failResult.retryAfterSeconds }
@@ -1090,7 +1090,7 @@ export async function logout(req, res) {
   }
   clearAuthCookie(res);
   return sendSuccess(res, {
-    message: 'Signed out successfully. Active session tokens have been revoked.'
+    message: 'You have been signed out.'
   });
 }
 
@@ -1304,7 +1304,7 @@ export async function uploadUserAvatar(req, res) {
     return sendSuccess(res, {
       avatar_url: avatarUrl,
       user: users[0]
-    }, 200, { message: 'Profile photo uploaded to Cloudinary successfully' });
+    }, 200, { message: 'Profile photo saved!' });
   } catch (err) {
     console.error('[UploadUserAvatar Error]:', err);
     return sendError(res, err.message || 'Failed uploading avatar', err.code || 'CLOUDINARY_UPLOAD_ERROR', err.statusCode || err.status || 500);
@@ -1394,7 +1394,7 @@ export async function changePassword(req, res) {
     });
 
     return sendSuccess(res, {
-      message: 'Password updated successfully. All other active sessions have been signed out.',
+      message: 'Password updated! Any other devices have been signed out for safety.',
       token: freshToken
     }, 200);
   } catch (err) {
@@ -1535,7 +1535,7 @@ export async function deleteAccount(req, res) {
     clearAuthCookie(res);
     return sendSuccess(res, {
       cloud_files_deleted: cloudFilesDeleted,
-      message: 'Account deactivated and personal/biometric verification artifacts erased. Sealed bilateral deal records are retained strictly for evidentiary integrity as required by law.'
+      message: 'Your account has been turned off and your saved ID details have been deleted. Finished deal records stay safely saved as legal proof for both sides.'
     }, 200);
   } catch (err) {
     console.error('[DeleteAccount Error]:', err);

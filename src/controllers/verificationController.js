@@ -118,14 +118,14 @@ export async function verifyBiometricLiveness(req, res, next) {
     if (!biometricConsentGranted) {
       return sendError(
         res,
-        'Explicit affirmative biometric processing consent is required under the Nigeria Data Protection Act (NDPA Section 30) before completing a face check.',
+        "Please tick the permission box first so we can run your face check (required by Nigeria's NDPA 2023 privacy law).",
         'BIOMETRIC_CONSENT_REQUIRED',
         400
       );
     }
 
     if (!selfie) {
-      return sendError(res, 'Selfie snapshot image (Base64) is required for biometric liveness check.', 'MISSING_IMAGE', 400);
+      return sendError(res, 'Please take a face photo first.', 'MISSING_IMAGE', 400);
     }
 
     const result = await DojahService.performLivenessCheck({
@@ -244,14 +244,14 @@ export async function uploadGovernmentId(req, res, next) {
     if (!identityConsentGranted) {
       return sendError(
         res,
-        'Explicit affirmative identity verification consent is required under the Nigeria Data Protection Act (NDPA Sections 25 & 30) before uploading a Government ID.',
+        "Please tick the permission box first before uploading your Government ID (required by Nigeria's NDPA 2023 privacy law).",
         'IDENTITY_CONSENT_REQUIRED',
         400
       );
     }
 
     if (!id_type || !id_number) {
-      return sendError(res, 'Government ID type and ID number are required.', 'MISSING_FIELDS', 400);
+      return sendError(res, 'Please choose your ID type and enter the ID number.', 'MISSING_FIELDS', 400);
     }
 
     // Validate ID type & format BEFORE uploading document bytes to cloud storage
@@ -259,19 +259,19 @@ export async function uploadGovernmentId(req, res, next) {
     const cleanNum = String(id_number).trim().toUpperCase();
     const allowedTypes = new Set(['nin', 'drivers_license', 'voters_card', 'passport']);
     if (!allowedTypes.has(cleanType)) {
-      return sendError(res, "Unsupported Government ID type. Allowed: NIN, Driver's License, Voter's Card, Passport.", 'INVALID_ID_TYPE', 400);
+      return sendError(res, "Please choose NIN, Driver's License, Voter's Card, or Passport.", 'INVALID_ID_TYPE', 400);
     }
     if (cleanType === 'nin' && !/^\d{11}$/.test(cleanNum)) {
-      return sendError(res, 'Invalid NIN format. National Identification Number must be exactly 11 numeric digits.', 'INVALID_NIN_FORMAT', 400);
+      return sendError(res, 'Your NIN must be exactly 11 numbers.', 'INVALID_NIN_FORMAT', 400);
     }
     if (cleanType === 'drivers_license' && !/^[A-Z0-9\-]{8,20}$/.test(cleanNum)) {
-      return sendError(res, "Invalid Driver's License number. Must be 8-20 alphanumeric characters.", 'INVALID_LICENSE_FORMAT', 400);
+      return sendError(res, "Driver's License number must be 8 to 20 letters and numbers.", 'INVALID_LICENSE_FORMAT', 400);
     }
     if (cleanType === 'voters_card' && !/^[A-Z0-9\-\s]{10,24}$/.test(cleanNum)) {
-      return sendError(res, "Invalid Voter's Card VIN. Must be 10-24 alphanumeric characters.", 'INVALID_VIN_FORMAT', 400);
+      return sendError(res, "Voter's Card number (VIN) must be 10 to 24 letters and numbers.", 'INVALID_VIN_FORMAT', 400);
     }
     if (cleanType === 'passport' && !/^[A-Z0-9]{7,15}$/.test(cleanNum)) {
-      return sendError(res, 'Invalid International Passport number. Must be 7-15 alphanumeric characters.', 'INVALID_PASSPORT_FORMAT', 400);
+      return sendError(res, 'Passport number must be 7 to 15 letters and numbers.', 'INVALID_PASSPORT_FORMAT', 400);
     }
 
     // Check duplicate ID BEFORE uploading bytes to cloud storage
@@ -288,7 +288,7 @@ export async function uploadGovernmentId(req, res, next) {
     if (dupUsers.length > 0) {
       return sendError(
         res,
-        'This Government ID number is already linked to another active Watchdog account.',
+        'This Government ID is already used on another active Watchdog account.',
         'DUPLICATE_GOVERNMENT_ID',
         409
       );

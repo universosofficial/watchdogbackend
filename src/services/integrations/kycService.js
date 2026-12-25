@@ -377,32 +377,32 @@ class KycService {
 
     // Strict ID number format enforcement per sovereign document type
     if (cleanType === 'nin' && !/^\d{11}$/.test(cleanNum)) {
-      const err = new Error('Invalid NIN format. National Identification Number must be exactly 11 numeric digits.');
+      const err = new Error('Your NIN must be exactly 11 numbers.');
       err.code = 'INVALID_NIN_FORMAT';
       err.status = 400;
       throw err;
     }
     if (cleanType === 'drivers_license' && !/^[A-Z0-9\-]{8,20}$/.test(cleanNum)) {
-      const err = new Error("Invalid Driver's License number. Must be 8-20 alphanumeric characters.");
+      const err = new Error("Driver's License number must be 8 to 20 letters and numbers.");
       err.code = 'INVALID_LICENSE_FORMAT';
       err.status = 400;
       throw err;
     }
     if (cleanType === 'voters_card' && !/^[A-Z0-9\-\s]{10,24}$/.test(cleanNum)) {
-      const err = new Error("Invalid Voter's Card VIN. Must be 10-24 alphanumeric characters.");
+      const err = new Error("Voter's Card number (VIN) must be 10 to 24 letters and numbers.");
       err.code = 'INVALID_VIN_FORMAT';
       err.status = 400;
       throw err;
     }
     if (cleanType === 'passport' && !/^[A-Z0-9]{7,15}$/.test(cleanNum)) {
-      const err = new Error('Invalid International Passport number. Must be 7-15 alphanumeric characters.');
+      const err = new Error('Passport number must be 7 to 15 letters and numbers.');
       err.code = 'INVALID_PASSPORT_FORMAT';
       err.status = 400;
       throw err;
     }
 
     if (!documentUrl) {
-      const err = new Error('Government ID document scan/photo is required.');
+      const err = new Error('Please upload a clear photo or PDF of your Government ID.');
       err.code = 'DOCUMENT_REQUIRED';
       err.status = 400;
       throw err;
@@ -740,32 +740,32 @@ class KycService {
     // Define tier specifications
     const tierThresholds = {
       tier_1: {
-        name: 'Tier 1: Basic Phone',
+        name: 'Basic (Phone Verified)',
         max_deal_amount: 500000,
         max_deal_amount_label: '₦500,000',
         currency: 'NGN',
-        badge: 'TIER 1: BASIC',
-        description: 'Verified mobile phone. Complete 3D face scan or upload your Government ID to unlock higher volume.',
+        badge: 'BASIC',
+        description: 'Phone verified. Complete a quick face check and upload your Government ID to unlock larger deals.',
         is_unlocked: true
       },
       tier_2: {
-        name: 'Tier 2: Single-Anchor Verified',
+        name: 'Verified (Step 1 Done)',
         max_deal_amount: 5000000,
         max_deal_amount_label: '₦5,000,000',
         currency: 'NGN',
-        badge: 'TIER 2: ANCHORED ✓',
+        badge: 'VERIFIED ✓',
         description: isIdVerified 
-          ? 'Official Government ID verified and locked. Deals up to ₦5,000,000.'
-          : '3D biometric facial liveness verified. Deals up to ₦5,000,000.',
+          ? 'Government ID verified. Deals up to ₦5,000,000.'
+          : 'Face check passed. Deals up to ₦5,000,000.',
         is_unlocked: computedTier === 'tier_2' || computedTier === 'tier_3'
       },
       tier_3: {
-        name: 'Tier 3: Dual-Anchor Enterprise',
+        name: 'Fully Verified',
         max_deal_amount: null,
-        max_deal_amount_label: 'Unlimited',
+        max_deal_amount_label: 'No limit',
         currency: 'NGN',
-        badge: 'TIER 3: DUAL ANCHOR CERTIFIED ✓',
-        description: 'Both Government ID and 3D facial biometrics verified. Unlimited transaction ceiling.',
+        badge: 'FULLY VERIFIED ✓',
+        description: 'Both face check and Government ID are verified. No deal amount limit.',
         is_unlocked: computedTier === 'tier_3'
       }
     };
