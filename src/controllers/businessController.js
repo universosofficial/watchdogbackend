@@ -110,9 +110,14 @@ export async function listMembers(req, res) {
       [businessId]
     );
 
+    const cleanMembers = members.map(m => ({
+      ...m,
+      email: (typeof m.email === 'string' && /@phone\.digitalwatchdog\.ng$/i.test(m.email.trim())) ? null : m.email
+    }));
+
     return sendSuccess(res, {
-      count: members.length,
-      members
+      count: cleanMembers.length,
+      members: cleanMembers
     });
   } catch (error) {
     console.error('[ListMembers Error]:', error);

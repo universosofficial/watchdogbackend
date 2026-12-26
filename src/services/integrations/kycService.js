@@ -574,6 +574,7 @@ class KycService {
       },
       items: rows.map(r => ({
         ...r,
+        email: (typeof r.email === 'string' && /@phone\.digitalwatchdog\.ng$/i.test(r.email.trim())) ? null : r.email,
         is_biometric_verified: Boolean(r.is_biometric_verified),
         is_bank_verified: Boolean(r.is_bank_verified),
         has_document: Boolean(r.has_document)

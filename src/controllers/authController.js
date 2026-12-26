@@ -16,6 +16,17 @@ const BCRYPT_ROUNDS = parseInt(process.env.BCRYPT_ROUNDS || '10', 10);
 const MAX_FAILED_LOGIN_ATTEMPTS = parseInt(process.env.MAX_FAILED_LOGIN_ATTEMPTS || '5', 10);
 const ACCOUNT_LOCKOUT_MINUTES = parseInt(process.env.ACCOUNT_LOCKOUT_MINUTES || '15', 10);
 
+function isSyntheticPhoneEmail(email) {
+  return typeof email === 'string' && /@phone\.digitalwatchdog\.ng$/i.test(email.trim());
+}
+
+function sanitizeDisplayEmail(email) {
+  if (!email || typeof email !== 'string') return null;
+  const trimmed = email.trim();
+  if (!trimmed || isSyntheticPhoneEmail(trimmed)) return null;
+  return trimmed;
+}
+
 function getRemainingLockSeconds(user) {
   if (!user?.locked_until) return 0;
   const unlockMs = new Date(user.locked_until).getTime();
@@ -219,7 +230,7 @@ export async function verifyPhoneRegistration(req, res) {
 
     const userId = crypto.randomUUID();
     const passwordHash = await bcrypt.hash(password || 'Password123!', BCRYPT_ROUNDS);
-    const assignedEmail = `${normalizedPhone.replace(/[^0-9]/g, '')}@phone.digitalwatchdog.ng`;
+    const assignedEmail = null;
     const userFullName = (full_name || 'Account User').trim();
 
     // 1. Insert user with phone auth, selected persona, and timestamped clickwrap Terms & Privacy acceptance
@@ -516,7 +527,7 @@ export async function loginPhone(req, res) {
       user: {
         id: user.id,
         phone: user.phone,
-        email: user.email,
+        email: sanitizeDisplayEmail(user.email),
         full_name: user.full_name,
         avatar_url: user.avatar_url || null,
         account_type: user.account_type || 'individual',
@@ -654,7 +665,7 @@ export async function login(req, res) {
     return sendSuccess(res, {
       user: {
         id: user.id,
-        email: user.email,
+        email: sanitizeDisplayEmail(user.email),
         phone: user.phone,
         full_name: user.full_name,
         avatar_url: user.avatar_url || null,
@@ -931,7 +942,7 @@ export async function getCurrentUser(req, res) {
       user: {
         id: user.id,
         phone: user.phone,
-        email: user.email,
+        email: sanitizeDisplayEmail(user.email),
         full_name: user.full_name,
         avatar_url: user.avatar_url || null,
         account_type: user.account_type || 'individual',
@@ -1183,7 +1194,27 @@ export async function updateUserProfile(req, res) {
     }
 
     const updatedName = requestedName;
-    const updatedEmail = email !== undefined ? (email ? email.trim() : null) : current.email;
+    let updatedEmail = sanitizeDisplayEmail(current.email);
+    if (email !== undefined) {
+      const cleanedEmail = sanitizeDisplayEmail(email);
+      if (cleanedEmail) {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(cleanedEmail)) {
+          return sendError(res, 'Please enter a valid email address.', 'INVALID_EMAIL_FORMAT', 400);
+        }
+        const normalizedEmail = cleanedEmail.toLowerCase();
+        const [emailConflict] = await pool.query(
+          'SELECT id FROM users WHERE LOWER(email) = ? AND id != ? LIMIT 1',
+          [normalizedEmail, userId]
+        );
+        if (emailConflict.length > 0) {
+          return sendError(res, 'That email address is already linked to another account.', 'EMAIL_ALREADY_EXISTS', 409);
+        }
+        updatedEmail = normalizedEmail;
+      } else {
+        updatedEmail = null;
+      }
+    }
     const currentNormalizedPhone = current.phone ? SmsService.normalizePhoneNumber(current.phone) : null;
     const requestedNormalizedPhone = phone !== undefined
       ? (phone ? SmsService.normalizePhoneNumber(phone) : null)
@@ -1259,8 +1290,12 @@ export async function updateUserProfile(req, res) {
       if (b.length > 0) updatedBusiness = b[0];
     }
 
+    const cleanUpdatedUser = updatedUser[0]
+      ? { ...updatedUser[0], email: sanitizeDisplayEmail(updatedUser[0].email) }
+      : null;
+
     return sendSuccess(res, {
-      user: updatedUser[0],
+      user: cleanUpdatedUser,
       business: updatedBusiness
     }, 200);
   } catch (err) {
@@ -1303,7 +1338,7 @@ export async function uploadUserAvatar(req, res) {
 
     return sendSuccess(res, {
       avatar_url: avatarUrl,
-      user: users[0]
+      user: users[0] ? { ...users[0], email: sanitizeDisplayEmail(users[0].email) } : null
     }, 200, { message: 'Profile photo saved!' });
   } catch (err) {
     console.error('[UploadUserAvatar Error]:', err);
@@ -1334,7 +1369,7 @@ export async function removeUserAvatar(req, res) {
 
     return sendSuccess(res, {
       avatar_url: null,
-      user: users[0]
+      user: users[0] ? { ...users[0], email: sanitizeDisplayEmail(users[0].email) } : null
     }, 200, { message: 'Profile photo removed successfully' });
   } catch (err) {
     console.error('[RemoveUserAvatar Error]:', err);
@@ -1710,7 +1745,7 @@ export async function exportUserData(req, res) {
       exported_at: new Date().toISOString(),
       controller: 'Watchdog by Univasos',
       privacy_contact: 'privacy@univaswatchdog.com',
-      profile: userRows[0],
+      profile: { ...userRows[0], email: sanitizeDisplayEmail(userRows[0].email) },
       consents,
       businesses,
       deals_count: deals.length,
