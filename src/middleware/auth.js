@@ -57,9 +57,12 @@ export async function authenticate(req, res, next) {
       return sendError(res, 'Please sign in again.', 'TOKEN_INVALID', 401);
     }
 
-    // Verify user exists, is active, and token version matches (immediate revocation support)
+    // Verify user exists, is active, not blocked, and token version matches (immediate revocation support)
     const [users] = await pool.query(
-      'SELECT id, email, full_name, phone, active_persona, country_code, default_currency, is_id_verified, kyc_tier, is_active, token_version, is_platform_admin FROM users WHERE id = ?',
+      `SELECT id, email, full_name, phone, active_persona, country_code, default_currency,
+              is_id_verified, kyc_tier, is_active, token_version, is_platform_admin,
+              moderation_status, moderation_reason, restriction_expires_at, warning_count, risk_score
+       FROM users WHERE id = ?`,
       [decoded.userId]
     );
 
@@ -69,6 +72,30 @@ export async function authenticate(req, res, next) {
 
     if (users[0].is_active === 0 || users[0].is_active === false) {
       return sendError(res, 'This account has been deactivated.', 'ACCOUNT_DEACTIVATED', 403);
+    }
+
+    if (users[0].moderation_status === 'blocked') {
+      const reason = users[0].moderation_reason ? ` Reason: ${users[0].moderation_reason}` : '';
+      return sendError(
+        res,
+        `Your account has been suspended by the Watchdog Safety Team.${reason}`,
+        'ACCOUNT_BLOCKED',
+        403
+      );
+    }
+
+    // Automatically restore temporary restrictions once their expiry passes
+    if (
+      users[0].moderation_status === 'restricted' &&
+      users[0].restriction_expires_at &&
+      new Date(users[0].restriction_expires_at).getTime() <= Date.now()
+    ) {
+      users[0].moderation_status = 'active';
+      users[0].restriction_expires_at = null;
+      pool.query(
+        `UPDATE users SET moderation_status = 'active', restriction_expires_at = NULL, updated_at = NOW() WHERE id = ?`,
+        [users[0].id]
+      ).catch(() => {});
     }
 
     const currentTokenVersion = Number(users[0].token_version || 1);
@@ -149,6 +176,26 @@ export function requirePlatformAdmin(req, res, next) {
       res,
       'Only approved Watchdog admins can access this.',
       'ADMIN_ACCESS_REQUIRED',
+      403
+    );
+  }
+  return next();
+}
+
+/**
+ * Blocks temporarily restricted accounts from starting, claiming, or accepting new deals
+ * while still allowing them to view and finish existing deals.
+ */
+export function requireUnrestrictedAccount(req, res, next) {
+  if (req.user?.moderation_status === 'restricted') {
+    const reason = req.user.moderation_reason ? ` Reason: ${req.user.moderation_reason}` : '';
+    const until = req.user.restriction_expires_at
+      ? ` This restriction ends on ${new Date(req.user.restriction_expires_at).toLocaleDateString()}.`
+      : '';
+    return sendError(
+      res,
+      `Your account is currently restricted from starting or joining new deals.${reason}${until}`,
+      'ACCOUNT_RESTRICTED',
       403
     );
   }

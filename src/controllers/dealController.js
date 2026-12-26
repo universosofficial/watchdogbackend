@@ -1,6 +1,7 @@
 import DealService from '../services/dealService.js';
 import ActivityService from '../services/activityService.js';
 import SmsService from '../services/integrations/smsService.js';
+import AiWarningService from '../services/aiWarningService.js';
 import { sendSuccess, sendError } from '../utils/response.js';
 
 /**
@@ -46,7 +47,22 @@ export async function createDeal(req, res, next) {
       userAgent
     });
 
-    return sendSuccess(res, result, 201);
+    // Real-time AI Safety Check on newly created deal
+    const aiCheck = await AiWarningService.analyzeDealActivity({
+      userId: req.userId,
+      businessId: req.businessId,
+      dealId: result.id,
+      title,
+      description,
+      termsText: terms_text,
+      amount,
+      currency
+    });
+
+    return sendSuccess(res, {
+      ...result,
+      ai_warning: aiCheck.flagged ? aiCheck.warning : null
+    }, 201);
   } catch (error) {
     next(error);
   }
@@ -122,7 +138,18 @@ export async function updateTerms(req, res, next) {
       userAgent
     });
 
-    return sendSuccess(res, result);
+    // Real-time AI Safety Check on updated deal terms
+    const aiCheck = await AiWarningService.analyzeDealActivity({
+      userId: req.userId,
+      businessId: req.businessId,
+      dealId,
+      termsText: terms_text !== undefined ? terms_text : terms
+    });
+
+    return sendSuccess(res, {
+      ...result,
+      ai_warning: aiCheck.flagged ? aiCheck.warning : null
+    });
   } catch (error) {
     next(error);
   }
@@ -472,7 +499,17 @@ export async function sendDealMessage(req, res, next) {
       messageText
     });
 
-    return sendSuccess(res, saved, 201);
+    // Real-time AI Safety Check on live deal chat message
+    const aiCheck = await AiWarningService.analyzeChatMessage({
+      userId: req.userId,
+      dealId,
+      messageText
+    });
+
+    return sendSuccess(res, {
+      ...saved,
+      ai_warning: aiCheck.flagged ? aiCheck.warning : null
+    }, 201);
   } catch (error) {
     next(error);
   }

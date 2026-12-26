@@ -51,7 +51,7 @@ import {
   listDisputes,
   getDispute
 } from '../controllers/disputeController.js';
-import { authenticate, requireBusiness } from '../middleware/auth.js';
+import { authenticate, requireBusiness, requireUnrestrictedAccount } from '../middleware/auth.js';
 import { requireDealAccess } from '../middleware/tenant.js';
 import { evidenceUpload } from '../middleware/upload.js';
 import { idempotency } from '../middleware/idempotency.js';
@@ -78,15 +78,15 @@ router.use(authenticate, requireBusiness);
 
 // 1. Root Deal Routes & Counterparty Invitations / Link Claiming
 router.get('/dashboard/summary', getDashboardSummary);
-router.post('/', idempotency(), createDeal);
+router.post('/', requireUnrestrictedAccount, idempotency(), createDeal);
 router.get('/', listDeals);
-router.post('/invitations/:token/accept', idempotency(), acceptInvitation);
-router.post('/:dealId/claim', claimDeal);
+router.post('/invitations/:token/accept', requireUnrestrictedAccount, idempotency(), acceptInvitation);
+router.post('/:dealId/claim', requireUnrestrictedAccount, claimDeal);
 
 // 2. Core Deal Lifecycle Routes (Guarded by requireDealAccess)
 router.get('/:dealId', requireDealAccess, getDealById);
 router.put('/:dealId/terms', requireDealAccess, idempotency(), updateTerms);
-router.post('/:dealId/accept', requireDealAccess, idempotency(), acceptDeal);
+router.post('/:dealId/accept', requireUnrestrictedAccount, requireDealAccess, idempotency(), acceptDeal);
 router.post('/:dealId/simulate-accept', requireDealAccess, idempotency(), simulatePartnerAccept);
 router.post('/:dealId/invite', requireDealAccess, sendInvitation);
 router.post('/:dealId/share/sms', requireDealAccess, shareDealViaSms);

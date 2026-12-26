@@ -5,6 +5,7 @@ import ActivityService from './activityService.js';
 import PaymentService from './paymentService.js';
 import TrustRadarService from './trustRadarService.js';
 import SmsService from './integrations/smsService.js';
+import AiWarningService from './aiWarningService.js';
 
 export const DEAL_STATUSES = [
   'draft',
@@ -678,8 +679,9 @@ export class DealService {
       [dealId]
     );
 
-    // Fetch persistent bilateral chat messages
+    // Fetch persistent bilateral chat messages & active AI safety warnings on this deal
     const messages = await DealService.listDealMessages(dealId);
+    const dealWarnings = await AiWarningService.getActiveWarningsForDeal(dealId).catch(() => []);
 
     // Fetch evidence records (including pre-payment baseline proof)
     const [evidenceRows] = await pool.query(
@@ -821,7 +823,8 @@ export class DealService {
       deliveries,
       disputes,
       evidence,
-      messages
+      messages,
+      deal_warnings: dealWarnings
     };
   }
 

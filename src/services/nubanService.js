@@ -2,6 +2,7 @@ import pool from '../config/db.js';
 import { AppError } from '../utils/response.js';
 import { checkNameMatch } from '../utils/nameMatcher.js';
 import ActivityService from './activityService.js';
+import AiWarningService from './aiWarningService.js';
 import crypto from 'crypto';
 
 export const SUPPORTED_BANKS = [
@@ -269,6 +270,16 @@ export class NubanService {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'mismatch_rejected', NOW())`,
         [logId, businessId, userId, accountNumber, bankCode, resolvedName, matchResult.matchScore]
       );
+
+      await AiWarningService.recordIdentityOrSecuritySignal({
+        userId,
+        category: 'identity_mismatch',
+        severity: 'high',
+        riskScore: 58,
+        title: 'Bank Account Name Mismatch Detected',
+        message: `You tried linking a bank account named "${resolvedName}", which does not match your Watchdog profile ("${user.full_name}"). Only link your own bank account.`,
+        signals: [`Bank account holder "${resolvedName}" did not match profile "${user.full_name}"`]
+      });
 
       throw new AppError(
         `Bank name does not match: The name on this bank account ("${resolvedName}") does not match your Watchdog profile name ("${user.full_name}" / "${business.name}"). Please use your own bank account.`,

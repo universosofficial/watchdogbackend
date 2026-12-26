@@ -6,6 +6,7 @@ import NubanService from '../services/nubanService.js';
 import storageService from '../services/storageService.js';
 import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
 import SecurityAuditService from '../services/securityAuditService.js';
+import AiWarningService from '../services/aiWarningService.js';
 import { assertValidFileSignature, detectMagicMime } from '../utils/fileSecurity.js';
 import crypto from 'crypto';
 import { sendSuccess, sendError } from '../utils/response.js';
@@ -286,6 +287,15 @@ export async function uploadGovernmentId(req, res, next) {
       [idNumberHash, cleanType, idNumberHash, req.userId]
     );
     if (dupUsers.length > 0) {
+      await AiWarningService.recordIdentityOrSecuritySignal({
+        userId: req.userId,
+        category: 'duplicate_id',
+        severity: 'critical',
+        riskScore: 78,
+        title: 'Duplicate Government ID Blocked',
+        message: 'You tried to upload a Government ID that is already registered on another Watchdog account. Each person may only verify one account.',
+        signals: [`Attempted duplicate ${cleanType.toUpperCase()} submission linked to another active user`]
+      });
       return sendError(
         res,
         'This Government ID is already used on another active Watchdog account.',

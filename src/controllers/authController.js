@@ -8,6 +8,7 @@ import SmsService from '../services/integrations/smsService.js';
 import TrustRadarService from '../services/trustRadarService.js';
 import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
 import SecurityAuditService from '../services/securityAuditService.js';
+import AiWarningService from '../services/aiWarningService.js';
 import { isUserPlatformAdmin } from '../middleware/auth.js';
 import { storageService } from '../services/storageService.js';
 import { assertValidFileSignature } from '../utils/fileSecurity.js';
@@ -56,6 +57,15 @@ async function recordFailedPasswordAttempt(req, user, meta = {}) {
       actorUserId: user.id,
       details: { failed_attempts: nextAttempts, lockout_minutes: ACCOUNT_LOCKOUT_MINUTES, ...meta }
     });
+    AiWarningService.recordIdentityOrSecuritySignal({
+      userId: user.id,
+      category: 'brute_force',
+      severity: 'high',
+      riskScore: 48,
+      title: 'Suspicious Sign-In Attempts Detected',
+      message: `Someone entered the wrong password ${nextAttempts} times in a row, so we temporarily locked your account to protect you. If this was not you, change your password right away.`,
+      signals: [`${nextAttempts} failed password tries triggered an automatic security lockout`]
+    }).catch(() => {});
     return { locked: true, retryAfterSeconds: ACCOUNT_LOCKOUT_MINUTES * 60, attempts: nextAttempts };
   }
 
@@ -405,7 +415,8 @@ export async function loginPhone(req, res) {
               phone_verified_at, is_biometric_verified, biometric_confidence, biometric_verified_at,
               id_type, id_number, id_status, id_verified_at, id_review_notes,
               nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
-              is_platform_admin, country_code, default_currency, active_persona, is_id_verified 
+              is_platform_admin, moderation_status, moderation_reason, restriction_expires_at,
+              warning_count, risk_score, country_code, default_currency, active_persona, is_id_verified 
        FROM users WHERE phone = ?`,
       [normalizedPhone]
     );
@@ -424,6 +435,16 @@ export async function loginPhone(req, res) {
 
     if (user.is_active === 0 || user.is_active === false) {
       return sendError(res, 'This account has been deactivated. Contact privacy@univaswatchdog.com for assistance.', 'ACCOUNT_DEACTIVATED', 403);
+    }
+
+    if (user.moderation_status === 'blocked') {
+      const reason = user.moderation_reason ? ` Reason: ${user.moderation_reason}` : '';
+      return sendError(
+        res,
+        `Your account has been suspended by the Watchdog Safety Team.${reason}`,
+        'ACCOUNT_BLOCKED',
+        403
+      );
     }
 
     // Per-account persistent brute-force lockout check (survives IP rotation & restarts)
@@ -521,6 +542,8 @@ export async function loginPhone(req, res) {
     const isIdVerified = Boolean(user.id_status === 'verified' || user.is_id_verified || defaultBusiness?.id_status === 'verified');
     const isVerified = isBiometricVerified && (isIdVerified || isBankVerified);
 
+    const activeWarnings = await AiWarningService.getActiveWarningsForUser(user.id).catch(() => []);
+
     setAuthCookie(res, token);
 
     return sendSuccess(res, {
@@ -542,8 +565,14 @@ export async function loginPhone(req, res) {
         id_verified_at: user.id_verified_at || defaultBusiness?.id_verified_at || null,
         id_review_notes: user.id_review_notes || null,
         is_platform_admin: isUserPlatformAdmin(user),
+        moderation_status: user.moderation_status || 'active',
+        moderation_reason: user.moderation_reason || null,
+        restriction_expires_at: user.restriction_expires_at || null,
+        warning_count: Number(user.warning_count || 0),
+        risk_score: Number(user.risk_score || 0),
         kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
+      active_warnings: activeWarnings,
       business: defaultBusiness,
       available_businesses: memberships,
       active_persona: activePersona,
@@ -589,7 +618,8 @@ export async function login(req, res) {
     const [users] = await pool.query(
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
-              country_code, default_currency, active_persona, is_id_verified 
+              is_platform_admin, moderation_status, moderation_reason, restriction_expires_at,
+              warning_count, risk_score, country_code, default_currency, active_persona, is_id_verified 
        FROM users WHERE email = ?`,
       [normalizedEmail]
     );
@@ -601,6 +631,16 @@ export async function login(req, res) {
     const user = users[0];
     if (user.is_active === 0 || user.is_active === false) {
       return sendError(res, 'This account has been deactivated. Contact privacy@univaswatchdog.com for assistance.', 'ACCOUNT_DEACTIVATED', 403);
+    }
+
+    if (user.moderation_status === 'blocked') {
+      const reason = user.moderation_reason ? ` Reason: ${user.moderation_reason}` : '';
+      return sendError(
+        res,
+        `Your account has been suspended by the Watchdog Safety Team.${reason}`,
+        'ACCOUNT_BLOCKED',
+        403
+      );
     }
 
     const remainingLockSec = getRemainingLockSeconds(user);
@@ -660,6 +700,8 @@ export async function login(req, res) {
       tv: Number(user.token_version || 1)
     });
 
+    const activeWarnings = await AiWarningService.getActiveWarningsForUser(user.id).catch(() => []);
+
     setAuthCookie(res, token);
 
     return sendSuccess(res, {
@@ -675,8 +717,15 @@ export async function login(req, res) {
         active_persona: activePersona,
         phone_verified: !!user.phone_verified_at,
         is_id_verified: !!user.is_id_verified,
+        is_platform_admin: isUserPlatformAdmin(user),
+        moderation_status: user.moderation_status || 'active',
+        moderation_reason: user.moderation_reason || null,
+        restriction_expires_at: user.restriction_expires_at || null,
+        warning_count: Number(user.warning_count || 0),
+        risk_score: Number(user.risk_score || 0),
         kyc_tier: user.kyc_tier || 'tier_1'
       },
+      active_warnings: activeWarnings,
       business: defaultBusiness,
       available_businesses: memberships,
       active_persona: activePersona,
@@ -882,7 +931,9 @@ export async function getCurrentUser(req, res) {
               active_persona, is_id_verified, phone_verified_at, 
               is_biometric_verified, biometric_confidence, biometric_verified_at,
               id_type, id_number, id_status, id_verified_at, id_review_notes,
-              nin_hash, kyc_tier, is_platform_admin, created_at 
+              nin_hash, kyc_tier, is_platform_admin,
+              moderation_status, moderation_reason, restriction_expires_at,
+              warning_count, risk_score, created_at 
        FROM users WHERE id = ?`,
       [userId]
     );
@@ -938,6 +989,8 @@ export async function getCurrentUser(req, res) {
     const isIdVerified = Boolean(user.id_status === 'verified' || user.is_id_verified || activeBusiness?.id_status === 'verified');
     const isVerified = isBiometricVerified && (isIdVerified || isBankVerified);
 
+    const activeWarnings = await AiWarningService.getActiveWarningsForUser(user.id).catch(() => []);
+
     return sendSuccess(res, {
       user: {
         id: user.id,
@@ -957,8 +1010,14 @@ export async function getCurrentUser(req, res) {
         id_verified_at: user.id_verified_at || activeBusiness?.id_verified_at || null,
         id_review_notes: user.id_review_notes || null,
         is_platform_admin: isUserPlatformAdmin(user),
+        moderation_status: user.moderation_status || 'active',
+        moderation_reason: user.moderation_reason || null,
+        restriction_expires_at: user.restriction_expires_at || null,
+        warning_count: Number(user.warning_count || 0),
+        risk_score: Number(user.risk_score || 0),
         kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
+      active_warnings: activeWarnings,
       active_business_id: activeBusiness?.id || null,
       active_role: req.role || 'owner',
       active_persona: user.active_persona || 'buyer',
@@ -1760,5 +1819,43 @@ export async function exportUserData(req, res) {
   } catch (err) {
     console.error('[ExportUserData Error]:', err);
     return sendError(res, 'Failed exporting account data', 'INTERNAL_ERROR', 500);
+  }
+}
+
+/**
+ * GET /api/v1/auth/warnings
+ * Returns active AI & Admin safety warnings for the signed-in user
+ */
+export async function getUserWarnings(req, res) {
+  try {
+    const warnings = await AiWarningService.getActiveWarningsForUser(req.userId);
+    return sendSuccess(res, {
+      count: warnings.length,
+      warnings
+    });
+  } catch (err) {
+    console.error('[GetUserWarnings Error]:', err);
+    return sendError(res, 'Failed loading safety warnings', 'INTERNAL_ERROR', 500);
+  }
+}
+
+/**
+ * POST /api/v1/auth/warnings/:warningId/acknowledge
+ * Marks an active warning as read / understood by the signed-in user
+ */
+export async function acknowledgeUserWarning(req, res) {
+  try {
+    const { warningId } = req.params;
+    const ok = await AiWarningService.acknowledgeWarning(req.userId, warningId);
+    if (!ok) {
+      return sendError(res, 'Warning not found or already acknowledged.', 'WARNING_NOT_FOUND', 404);
+    }
+    return sendSuccess(res, {
+      acknowledged: true,
+      warning_id: warningId
+    });
+  } catch (err) {
+    console.error('[AcknowledgeUserWarning Error]:', err);
+    return sendError(res, 'Failed updating safety warning', 'INTERNAL_ERROR', 500);
   }
 }

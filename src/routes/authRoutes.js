@@ -19,6 +19,8 @@ import {
   exportUserData,
   getUserConsents,
   withdrawUserConsent,
+  getUserWarnings,
+  acknowledgeUserWarning,
   logout
 } from '../controllers/authController.js';
 import { authenticate } from '../middleware/auth.js';
@@ -51,6 +53,8 @@ router.post('/change-password', authenticate, authRateLimiter, changePassword);
 router.get('/data-export', authenticate, exportUserData);
 router.get('/consents', authenticate, getUserConsents);
 router.post('/consents/withdraw', authenticate, withdrawUserConsent);
+router.get('/warnings', authenticate, getUserWarnings);
+router.post('/warnings/:warningId/acknowledge', authenticate, acknowledgeUserWarning);
 router.post('/delete-account', authenticate, authRateLimiter, deleteAccount);
 router.post('/switch-persona', authenticate, switchPersona);
 router.post('/switch-business', authenticate, switchBusiness);
