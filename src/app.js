@@ -76,10 +76,12 @@ const configuredOrigins = (process.env.CORS_ORIGIN || '')
 const allowedOrigins = new Set([
   ...configuredOrigins,
   'https://watchdogfrontend.vercel.app',
+  'https://watchdogadmin.vercel.app',
   'https://watchdog.univasos.com',
   'https://app.watchdog.univasos.com',
   'https://univaswatchdog.com',
   'https://www.univaswatchdog.com',
+  'https://admin.univaswatchdog.com',
   // Capacitor native mobile app webview origins
   'capacitor://localhost',
   'https://localhost',

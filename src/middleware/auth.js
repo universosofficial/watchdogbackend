@@ -168,6 +168,113 @@ export function isUserPlatformAdmin(user) {
 }
 
 /**
+ * Strict Admin Portal Authentication Middleware
+ * - Accepts ONLY Admin-scoped JWTs (scope === 'admin') issued by POST /api/v1/admin/auth/login.
+ * - Rejects regular consumer app sessions so Admin Login is completely separate.
+ * - Supports both dedicated admin_accounts and promoted platform-admin users.
+ */
+export async function authenticateAdmin(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+    let token = null;
+
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.split(' ')[1];
+    } else if (req.cookies && req.cookies['dw_admin_session']) {
+      token = req.cookies['dw_admin_session'];
+    }
+
+    if (!token) {
+      return sendError(res, 'Please sign in to the Watchdog Admin Portal.', 'ADMIN_UNAUTHORIZED', 401);
+    }
+
+    let decoded;
+    try {
+      decoded = verifyToken(token);
+    } catch (err) {
+      if (err.name === 'TokenExpiredError') {
+        return sendError(res, 'Your admin session timed out. Please sign in again.', 'ADMIN_TOKEN_EXPIRED', 401);
+      }
+      return sendError(res, 'Invalid admin session. Please sign in again.', 'ADMIN_TOKEN_INVALID', 401);
+    }
+
+    if (decoded.scope !== 'admin') {
+      return sendError(
+        res,
+        'Separate Admin Portal sign-in is required. Regular user sessions cannot access Admin APIs.',
+        'ADMIN_LOGIN_REQUIRED',
+        403
+      );
+    }
+
+    if (decoded.authSource === 'admin_account') {
+      const [rows] = await pool.query(
+        'SELECT id, email, full_name, role, is_active, token_version, last_login_at FROM admin_accounts WHERE id = ?',
+        [decoded.adminId || decoded.userId]
+      );
+      if (rows.length === 0 || !rows[0].is_active) {
+        return sendError(res, 'Admin account is inactive or not found.', 'ADMIN_UNAUTHORIZED', 401);
+      }
+      const currentTv = Number(rows[0].token_version || 1);
+      if (Number(decoded.tv || 0) !== currentTv) {
+        return sendError(res, 'Your admin session was signed out. Please sign in again.', 'ADMIN_TOKEN_REVOKED', 401);
+      }
+      req.admin = {
+        id: rows[0].id,
+        email: rows[0].email,
+        phone: null,
+        full_name: rows[0].full_name,
+        role: rows[0].role,
+        auth_source: 'admin_account',
+        is_platform_admin: true,
+        last_login_at: rows[0].last_login_at
+      };
+      req.user = req.admin;
+      req.userId = rows[0].id;
+      req.tokenVersion = currentTv;
+      return next();
+    }
+
+    // Platform Admin from users table (logged in via /api/v1/admin/auth/login)
+    const [users] = await pool.query(
+      `SELECT id, email, full_name, phone, is_active, is_platform_admin, moderation_status, token_version
+       FROM users WHERE id = ?`,
+      [decoded.adminId || decoded.userId]
+    );
+    if (users.length === 0 || !users[0].is_active || users[0].moderation_status === 'blocked') {
+      return sendError(res, 'Admin account is inactive.', 'ADMIN_UNAUTHORIZED', 401);
+    }
+    if (!isUserPlatformAdmin(users[0])) {
+      return sendError(res, 'Admin access has been removed from this account.', 'ADMIN_ACCESS_REQUIRED', 403);
+    }
+    const currentTv = Number(users[0].token_version || 1);
+    if (Number(decoded.tv || 0) !== currentTv) {
+      return sendError(res, 'Your admin session was signed out. Please sign in again.', 'ADMIN_TOKEN_REVOKED', 401);
+    }
+
+    const cleanEmail = (typeof users[0].email === 'string' && !/@phone\.digitalwatchdog\.ng$/i.test(users[0].email))
+      ? users[0].email
+      : null;
+    req.admin = {
+      id: users[0].id,
+      email: cleanEmail,
+      phone: users[0].phone,
+      full_name: users[0].full_name,
+      role: 'super_admin',
+      auth_source: 'user_admin',
+      is_platform_admin: true
+    };
+    req.user = { ...users[0], is_platform_admin: true };
+    req.userId = users[0].id;
+    req.tokenVersion = currentTv;
+    return next();
+  } catch (error) {
+    console.error('[Admin Auth Middleware Error]:', error);
+    return sendError(res, 'Internal admin authentication error', 'INTERNAL_ERROR', 500);
+  }
+}
+
+/**
  * Platform KYC Compliance Admin middleware (used for /api/v1/verification/admin/*)
  */
 export function requirePlatformAdmin(req, res, next) {

@@ -1,6 +1,97 @@
 import AdminService from '../services/adminService.js';
+import AdminAuthService, { setAdminAuthCookie, clearAdminAuthCookie } from '../services/adminAuthService.js';
 import AiWarningService from '../services/aiWarningService.js';
 import { sendSuccess } from '../utils/response.js';
+
+export async function adminLogin(req, res, next) {
+  try {
+    const identifier = req.body?.identifier || req.body?.email || req.body?.phone;
+    const password = req.body?.password;
+    const result = await AdminAuthService.login({
+      identifier,
+      password,
+      ipAddress: req.ip || null,
+      userAgent: req.headers['user-agent'] || null
+    });
+    setAdminAuthCookie(res, result.token);
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function getAdminMe(req, res) {
+  return sendSuccess(res, { admin: req.admin });
+}
+
+export async function adminLogout(req, res, next) {
+  try {
+    await AdminAuthService.logout(req.admin);
+    clearAdminAuthCookie(res);
+    return sendSuccess(res, { message: 'Signed out of Admin Portal.' });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function changeAdminPassword(req, res, next) {
+  try {
+    const { current_password, new_password } = req.body;
+    const result = await AdminAuthService.changePassword({
+      admin: req.admin,
+      currentPassword: current_password,
+      newPassword: new_password,
+      ipAddress: req.ip || null
+    });
+    setAdminAuthCookie(res, result.token);
+    return sendSuccess(res, result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function listAdminTeam(req, res, next) {
+  try {
+    const accounts = await AdminAuthService.listAdminAccounts();
+    return sendSuccess(res, { count: accounts.length, accounts });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function createAdminTeamMember(req, res, next) {
+  try {
+    const { email, password, full_name, role } = req.body;
+    const created = await AdminAuthService.createAdminAccount({
+      creatorAdmin: req.admin,
+      email,
+      password,
+      fullName: full_name,
+      role,
+      ipAddress: req.ip || null
+    });
+    return sendSuccess(res, created, 201);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function updateAdminTeamMember(req, res, next) {
+  try {
+    const { adminId } = req.params;
+    const { is_active, role } = req.body;
+    const updated = await AdminAuthService.updateAdminAccount({
+      actorAdmin: req.admin,
+      targetAdminId: adminId,
+      isActive: is_active,
+      role,
+      ipAddress: req.ip || null
+    });
+    return sendSuccess(res, updated);
+  } catch (error) {
+    next(error);
+  }
+}
 
 export async function getAdminOverview(req, res, next) {
   try {

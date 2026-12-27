@@ -52,11 +52,12 @@ export class AdminService {
     const [recentActions] = await pool.query(
       `SELECT
          a.id, a.action_type, a.reason, a.metadata_json, a.created_at,
-         admin_u.full_name AS admin_name,
+         COALESCE(adm_a.full_name, admin_u.full_name, 'Watchdog Admin') AS admin_name,
          target_u.id AS target_user_id,
          target_u.full_name AS target_user_name,
          target_u.phone AS target_user_phone
        FROM admin_moderation_actions a
+       LEFT JOIN admin_accounts adm_a ON adm_a.id = a.admin_user_id
        LEFT JOIN users admin_u ON admin_u.id = a.admin_user_id
        LEFT JOIN users target_u ON target_u.id = a.target_user_id
        ORDER BY a.created_at DESC
@@ -269,9 +270,11 @@ export class AdminService {
     }
 
     const [warnings] = await pool.query(
-      `SELECT w.*, d.reference_no AS deal_ref, d.title AS deal_title, admin_u.full_name AS created_by_admin_name
+      `SELECT w.*, d.reference_no AS deal_ref, d.title AS deal_title,
+              COALESCE(adm_a.full_name, admin_u.full_name) AS created_by_admin_name
        FROM user_warnings w
        LEFT JOIN deals d ON d.id = w.deal_id
+       LEFT JOIN admin_accounts adm_a ON adm_a.id = w.created_by_admin_id
        LEFT JOIN users admin_u ON admin_u.id = w.created_by_admin_id
        WHERE w.user_id = ?
        ORDER BY w.created_at DESC
@@ -280,8 +283,9 @@ export class AdminService {
     );
 
     const [moderationHistory] = await pool.query(
-      `SELECT a.*, admin_u.full_name AS admin_name
+      `SELECT a.*, COALESCE(adm_a.full_name, admin_u.full_name, 'Watchdog Admin') AS admin_name
        FROM admin_moderation_actions a
+       LEFT JOIN admin_accounts adm_a ON adm_a.id = a.admin_user_id
        LEFT JOIN users admin_u ON admin_u.id = a.admin_user_id
        WHERE a.target_user_id = ?
        ORDER BY a.created_at DESC
@@ -754,10 +758,11 @@ export class AdminService {
     const [moderationLogs] = await pool.query(
       `SELECT
          a.id, a.action_type, a.reason, a.metadata_json, a.ip_address, a.created_at,
-         admin_u.full_name AS admin_name,
+         COALESCE(adm_a.full_name, admin_u.full_name, 'Watchdog Admin') AS admin_name,
          target_u.full_name AS target_user_name,
          target_u.phone AS target_user_phone
        FROM admin_moderation_actions a
+       LEFT JOIN admin_accounts adm_a ON adm_a.id = a.admin_user_id
        LEFT JOIN users admin_u ON admin_u.id = a.admin_user_id
        LEFT JOIN users target_u ON target_u.id = a.target_user_id
        ORDER BY a.created_at DESC

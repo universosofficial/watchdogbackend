@@ -1,6 +1,14 @@
 import { Router } from 'express';
-import { authenticate, requirePlatformAdmin } from '../middleware/auth.js';
+import { authenticateAdmin } from '../middleware/auth.js';
+import { authRateLimiter } from '../middleware/rateLimiter.js';
 import {
+  adminLogin,
+  getAdminMe,
+  adminLogout,
+  changeAdminPassword,
+  listAdminTeam,
+  createAdminTeamMember,
+  updateAdminTeamMember,
   getAdminOverview,
   listAdminUsers,
   getAdminUserDossier,
@@ -17,8 +25,20 @@ import { streamAdminKycDocument } from '../controllers/verificationController.js
 
 const router = Router();
 
-// All Admin Portal routes strictly require authenticated Platform Admin privileges
-router.use(authenticate, requirePlatformAdmin);
+// Dedicated Admin Login (public, rate-limited, issues admin-scoped JWT only)
+router.post('/auth/login', authRateLimiter, adminLogin);
+
+// All remaining Admin Portal routes strictly require an Admin-scoped JWT from /admin/auth/login
+router.use(authenticateAdmin);
+
+router.get('/auth/me', getAdminMe);
+router.post('/auth/logout', adminLogout);
+router.post('/auth/change-password', authRateLimiter, changeAdminPassword);
+
+// Dedicated Admin Portal Accounts Management
+router.get('/team', listAdminTeam);
+router.post('/team', createAdminTeamMember);
+router.patch('/team/:adminId', updateAdminTeamMember);
 
 router.get('/overview', getAdminOverview);
 
