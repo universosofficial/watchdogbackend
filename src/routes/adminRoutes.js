@@ -19,6 +19,9 @@ import {
   listAdminWarnings,
   reviewAdminWarning,
   listAdminDeals,
+  getAdminDealInvestigation,
+  streamAdminDealEvidence,
+  performAdminDealAction,
   listAdminAuditLogs
 } from '../controllers/adminController.js';
 import { streamAdminKycDocument } from '../controllers/verificationController.js';
@@ -55,8 +58,11 @@ router.post('/users/:userId/ai-scan', runAdminAiScan);
 router.get('/warnings', listAdminWarnings);
 router.post('/warnings/:warningId/review', reviewAdminWarning);
 
-// Platform Deals & Audit Logs Oversight
+// Platform Deals Investigation & Audit Logs Oversight
 router.get('/deals', listAdminDeals);
+router.get('/deals/:dealId', getAdminDealInvestigation);
+router.get('/deals/:dealId/evidence/:evidenceId', streamAdminDealEvidence);
+router.post('/deals/:dealId/action', performAdminDealAction);
 router.get('/audit-logs', listAdminAuditLogs);
 
 export default router;

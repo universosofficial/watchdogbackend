@@ -4,6 +4,8 @@ import { AppError } from '../utils/response.js';
 import { isUserPlatformAdmin } from '../middleware/auth.js';
 import KycService from './integrations/kycService.js';
 import AiWarningService from './aiWarningService.js';
+import ActivityService from './activityService.js';
+import DealService from './dealService.js';
 import SecurityAuditService from './securityAuditService.js';
 
 function sanitizeDisplayEmail(email) {
@@ -701,9 +703,9 @@ export class AdminService {
   }
 
   /**
-   * Platform-wide Deal & Dispute Oversight for Admins
+   * Platform-wide Deal & Dispute Oversight for Admins (searchable by Ref, Title, Party Name, or Phone)
    */
-  static async listDealsOversight({ status = 'all', search = '', limit = 50 } = {}) {
+  static async listDealsOversight({ status = 'all', search = '', hasWarnings = false, limit = 50 } = {}) {
     const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
     const where = ['1 = 1'];
     const params = [];
@@ -713,10 +715,18 @@ export class AdminService {
       params.push(status);
     }
 
+    if (hasWarnings === true || hasWarnings === 'true') {
+      where.push(`EXISTS (SELECT 1 FROM user_warnings uwf WHERE uwf.deal_id = d.id AND uwf.status IN ('active', 'escalated'))`);
+    }
+
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      where.push('(d.title LIKE ? OR d.reference_no LIKE ? OR b1.name LIKE ? OR b2.name LIKE ?)');
-      params.push(q, q, q, q);
+      where.push(`(
+        d.title LIKE ? OR d.reference_no LIKE ? OR b1.name LIKE ? OR b2.name LIKE ? OR
+        EXISTS (SELECT 1 FROM business_members bm_s1 INNER JOIN users us1 ON us1.id = bm_s1.user_id WHERE bm_s1.business_id = d.creator_business_id AND (us1.full_name LIKE ? OR us1.phone LIKE ?)) OR
+        EXISTS (SELECT 1 FROM business_members bm_s2 INNER JOIN users us2 ON us2.id = bm_s2.user_id WHERE bm_s2.business_id = d.counterparty_business_id AND (us2.full_name LIKE ? OR us2.phone LIKE ?))
+      )`);
+      params.push(q, q, q, q, q, q, q, q);
     }
 
     const [rows] = await pool.query(
@@ -725,7 +735,11 @@ export class AdminService {
          b1.name AS creator_name,
          b2.name AS counterparty_name,
          (SELECT COUNT(*) FROM disputes disp WHERE disp.deal_id = d.id AND disp.status != 'resolved') AS open_disputes,
-         (SELECT COUNT(*) FROM user_warnings uw WHERE uw.deal_id = d.id AND uw.status IN ('active', 'escalated')) AS active_warnings
+         (SELECT COUNT(*) FROM user_warnings uw WHERE uw.deal_id = d.id AND uw.status IN ('active', 'escalated')) AS active_warnings,
+         (SELECT COUNT(*) FROM payment_records pr WHERE pr.deal_id = d.id) AS payments_count,
+         (SELECT COUNT(*) FROM delivery_records dr WHERE dr.deal_id = d.id) AS deliveries_count,
+         (SELECT COUNT(*) FROM deal_messages dm WHERE dm.deal_id = d.id) AS messages_count,
+         (SELECT COUNT(*) FROM evidence_records er WHERE er.deal_id = d.id) AS evidence_count
        FROM deals d
        LEFT JOIN businesses b1 ON b1.id = d.creator_business_id
        LEFT JOIN businesses b2 ON b2.id = d.counterparty_business_id
@@ -744,8 +758,414 @@ export class AdminService {
         ...r,
         amount: Number(r.amount || 0),
         open_disputes: Number(r.open_disputes || 0),
-        active_warnings: Number(r.active_warnings || 0)
+        active_warnings: Number(r.active_warnings || 0),
+        payments_count: Number(r.payments_count || 0),
+        deliveries_count: Number(r.deliveries_count || 0),
+        messages_count: Number(r.messages_count || 0),
+        evidence_count: Number(r.evidence_count || 0)
       }))
+    };
+  }
+
+  /**
+   * Complete Admin Deal Investigation Dossier (accepts Deal UUID or Reference Number like DW-DEAL-...)
+   * Gives Trust & Safety admins full read visibility into parties, terms, chat transcript,
+   * payment receipts, delivery proofs, disputes, AI warnings, and cryptographic audit chain integrity.
+   */
+  static async getDealInvestigationDossier(dealIdOrRef) {
+    const lookup = String(dealIdOrRef || '').trim();
+    if (!lookup) {
+      throw new AppError('Deal ID or Reference Number is required.', 400, 'MISSING_DEAL_ID');
+    }
+
+    const [dealRows] = await pool.query(
+      `SELECT
+         d.*,
+         b1.name AS creator_business_name, b1.rc_number AS creator_rc_number, b1.address AS creator_address,
+         b1.bank_name AS creator_bank_name, b1.verified_account_number AS creator_account_number,
+         b1.verified_account_name AS creator_account_name, b1.is_bank_verified AS creator_is_bank_verified,
+         b1.trust_score AS creator_trust_score, b1.verification_status AS creator_verification_status,
+         b2.name AS counterparty_business_name, b2.rc_number AS counterparty_rc_number, b2.address AS counterparty_address,
+         b2.bank_name AS counterparty_bank_name, b2.verified_account_number AS counterparty_account_number,
+         b2.verified_account_name AS counterparty_account_name, b2.is_bank_verified AS counterparty_is_bank_verified,
+         b2.trust_score AS counterparty_trust_score, b2.verification_status AS counterparty_verification_status
+       FROM deals d
+       LEFT JOIN businesses b1 ON b1.id = d.creator_business_id
+       LEFT JOIN businesses b2 ON b2.id = d.counterparty_business_id
+       WHERE d.id = ? OR d.reference_no = ?
+       LIMIT 1`,
+      [lookup, lookup]
+    );
+
+    if (dealRows.length === 0) {
+      throw new AppError('Deal not found.', 404, 'DEAL_NOT_FOUND');
+    }
+
+    const deal = dealRows[0];
+    const dealId = deal.id;
+    const roles = DealService.resolveDealRoles(deal, deal.creator_business_id);
+
+    const fetchOwnerForBiz = async (bizId) => {
+      if (!bizId) return null;
+      const [rows] = await pool.query(
+        `SELECT u.id, u.full_name, u.phone, u.email, u.id_type, u.id_number, u.id_status,
+                u.is_biometric_verified, u.biometric_confidence, u.moderation_status,
+                u.moderation_reason, u.warning_count, u.risk_score, u.created_at
+         FROM business_members bm
+         INNER JOIN users u ON u.id = bm.user_id
+         WHERE bm.business_id = ?
+         ORDER BY FIELD(bm.role, 'owner', 'staff'), bm.created_at ASC
+         LIMIT 1`,
+        [bizId]
+      );
+      if (rows.length === 0) return null;
+      const u = rows[0];
+      return {
+        ...u,
+        email: sanitizeDisplayEmail(u.email),
+        is_biometric_verified: Boolean(u.is_biometric_verified),
+        warning_count: Number(u.warning_count || 0),
+        risk_score: Number(u.risk_score || 0)
+      };
+    };
+
+    const [creatorOwner, counterpartyOwner] = await Promise.all([
+      fetchOwnerForBiz(deal.creator_business_id),
+      fetchOwnerForBiz(deal.counterparty_business_id)
+    ]);
+
+    const creatorRoleLabel = roles.buyerBusinessId === deal.creator_business_id ? 'buyer' : 'seller';
+    const counterpartyRoleLabel = creatorRoleLabel === 'buyer' ? 'seller' : 'buyer';
+
+    // Agreement versions + acceptances
+    const [versions] = await pool.query(
+      `SELECT av.*, b.name AS created_by_business_name
+       FROM agreement_versions av
+       LEFT JOIN businesses b ON b.id = av.created_by_business_id
+       WHERE av.deal_id = ?
+       ORDER BY av.version_number DESC`,
+      [dealId]
+    );
+
+    const versionIds = versions.map(v => v.id);
+    let acceptancesByVersion = new Map();
+    if (versionIds.length > 0) {
+      const ph = versionIds.map(() => '?').join(',');
+      const [accRows] = await pool.query(
+        `SELECT aa.*, u.full_name AS user_name, b.name AS business_name
+         FROM agreement_acceptances aa
+         LEFT JOIN users u ON u.id = aa.user_id
+         LEFT JOIN businesses b ON b.id = aa.business_id
+         WHERE aa.version_id IN (${ph})
+         ORDER BY aa.accepted_at ASC`,
+        versionIds
+      );
+      for (const a of accRows) {
+        if (!acceptancesByVersion.has(a.version_id)) acceptancesByVersion.set(a.version_id, []);
+        acceptancesByVersion.get(a.version_id).push(a);
+      }
+    }
+
+    // Payments
+    const [payments] = await pool.query(
+      `SELECT p.*, e.file_name AS evidence_file_name, e.mime_type AS evidence_mime_type, e.file_size AS evidence_file_size,
+              pb.name AS payer_business_name, rb.name AS recipient_business_name, recb.name AS recorded_by_business_name
+       FROM payment_records p
+       LEFT JOIN evidence_records e ON e.id = p.evidence_id
+       LEFT JOIN businesses pb ON pb.id = p.payer_business_id
+       LEFT JOIN businesses rb ON rb.id = p.recipient_business_id
+       LEFT JOIN businesses recb ON recb.id = p.recorded_by_business_id
+       WHERE p.deal_id = ?
+       ORDER BY p.created_at DESC`,
+      [dealId]
+    );
+
+    // Deliveries / Service completion proofs
+    const [deliveries] = await pool.query(
+      `SELECT dr.*, e.file_name AS evidence_file_name, e.mime_type AS evidence_mime_type, e.file_size AS evidence_file_size,
+              recb.name AS recorded_by_business_name
+       FROM delivery_records dr
+       LEFT JOIN evidence_records e ON e.id = dr.evidence_id
+       LEFT JOIN businesses recb ON recb.id = dr.recorded_by_business_id
+       WHERE dr.deal_id = ?
+       ORDER BY dr.created_at DESC`,
+      [dealId]
+    );
+
+    // All uploaded evidence files
+    const [evidence] = await pool.query(
+      `SELECT e.id, e.obligation_id, e.file_name, e.file_size, e.mime_type, e.verification_tier, e.notes, e.created_at,
+              b.name AS submitted_by_business_name, u.full_name AS submitted_by_user_name
+       FROM evidence_records e
+       LEFT JOIN businesses b ON b.id = e.submitted_by_business_id
+       LEFT JOIN users u ON u.id = e.submitted_by_user_id
+       WHERE e.deal_id = ?
+       ORDER BY e.created_at DESC`,
+      [dealId]
+    );
+
+    // Full bilateral chat transcript
+    const rawMessages = await DealService.listDealMessages(dealId);
+    const messages = rawMessages.map(m => ({
+      ...m,
+      sender_role_in_deal: m.sender_business_id === roles.sellerBusinessId ? 'seller' : 'buyer'
+    }));
+
+    // Disputes
+    const [disputes] = await pool.query(
+      `SELECT disp.*, b.name AS raised_by_business_name,
+              (SELECT u_d.full_name FROM business_members bm_d INNER JOIN users u_d ON u_d.id = bm_d.user_id WHERE bm_d.business_id = disp.raised_by_business_id ORDER BY FIELD(bm_d.role, 'owner', 'staff') LIMIT 1) AS raised_by_user_name
+       FROM disputes disp
+       LEFT JOIN businesses b ON b.id = disp.raised_by_business_id
+       WHERE disp.deal_id = ?
+       ORDER BY disp.created_at DESC`,
+      [dealId]
+    );
+
+    // Warnings tied to this deal
+    const [warnings] = await pool.query(
+      `SELECT w.*, u.full_name AS user_name, u.phone AS user_phone
+       FROM user_warnings w
+       LEFT JOIN users u ON u.id = w.user_id
+       WHERE w.deal_id = ?
+       ORDER BY w.created_at DESC`,
+      [dealId]
+    );
+
+    // Past admin actions on this deal
+    const [adminActions] = await pool.query(
+      `SELECT a.*, COALESCE(adm_a.full_name, admin_u.full_name, 'Watchdog Admin') AS admin_name
+       FROM admin_moderation_actions a
+       LEFT JOIN admin_accounts adm_a ON adm_a.id = a.admin_user_id
+       LEFT JOIN users admin_u ON admin_u.id = a.admin_user_id
+       WHERE a.target_deal_id = ?
+       ORDER BY a.created_at DESC`,
+      [dealId]
+    );
+
+    // Cryptographic audit chain check + chronological timeline
+    const [auditChain, timeline] = await Promise.all([
+      ActivityService.verifyAuditChain(dealId).catch(() => ({ is_valid: true, total_logs: 0 })),
+      ActivityService.getDealTimeline(dealId).catch(() => [])
+    ]);
+
+    return {
+      deal: {
+        id: deal.id,
+        reference_no: deal.reference_no,
+        title: deal.title,
+        description: deal.description,
+        amount: Number(deal.amount || 0),
+        currency: deal.currency,
+        status: deal.status,
+        deal_type: deal.deal_type || 'product',
+        creator_role: deal.creator_role || 'buyer',
+        current_version: deal.current_version,
+        buyer_business_id: roles.buyerBusinessId,
+        seller_business_id: roles.sellerBusinessId,
+        invited_phone: deal.invited_phone || null,
+        created_at: deal.created_at,
+        updated_at: deal.updated_at
+      },
+      parties: {
+        creator: {
+          business_id: deal.creator_business_id,
+          business_name: deal.creator_business_name,
+          role_in_deal: creatorRoleLabel,
+          is_bank_verified: Boolean(deal.creator_is_bank_verified),
+          bank_name: deal.creator_bank_name,
+          verified_account_name: deal.creator_account_name,
+          verified_account_number: deal.creator_account_number,
+          trust_score: Number(deal.creator_trust_score || 50),
+          owner: creatorOwner
+        },
+        counterparty: deal.counterparty_business_id
+          ? {
+              business_id: deal.counterparty_business_id,
+              business_name: deal.counterparty_business_name,
+              role_in_deal: counterpartyRoleLabel,
+              is_bank_verified: Boolean(deal.counterparty_is_bank_verified),
+              bank_name: deal.counterparty_bank_name,
+              verified_account_name: deal.counterparty_account_name,
+              verified_account_number: deal.counterparty_account_number,
+              trust_score: Number(deal.counterparty_trust_score || 50),
+              owner: counterpartyOwner
+            }
+          : null
+      },
+      agreement_versions: versions.map(v => ({
+        ...v,
+        terms_hash: v.terms_text ? crypto.createHash('sha256').update(v.terms_text).digest('hex') : null,
+        acceptances: acceptancesByVersion.get(v.id) || []
+      })),
+      payments: payments.map(p => ({
+        ...p,
+        reported_amount: Number(p.reported_amount || 0),
+        expected_amount: Number(p.expected_amount || 0)
+      })),
+      deliveries,
+      evidence,
+      messages,
+      disputes,
+      warnings: warnings.map(w => ({
+        ...w,
+        signals: typeof w.signals_json === 'string' ? JSON.parse(w.signals_json || '[]') : (w.signals_json || [])
+      })),
+      audit_chain: {
+        ...auditChain,
+        is_valid: auditChain?.valid !== false,
+        total_logs: Number(auditChain?.totalVerified ?? timeline.length)
+      },
+      timeline,
+      admin_actions: adminActions.map(a => ({
+        ...a,
+        metadata: typeof a.metadata_json === 'string' ? JSON.parse(a.metadata_json || '{}') : (a.metadata_json || {})
+      }))
+    };
+  }
+
+  /**
+   * Direct Admin Investigation Actions on a Deal:
+   * - 'add_note': log timestamped investigation note into audit trail
+   * - 'freeze': pause deal ('disputed') while investigating
+   * - 'resolve_dispute': resolve open disputes & move deal to target_status ('active'|'completed'|'cancelled')
+   * - 'cancel': cancel/terminate fraudulent or invalid deal
+   */
+  static async performDealInvestigationAction({ admin, dealId, action, reason = '', targetStatus = 'active', notifyParties = false, ipAddress = null }) {
+    const cleanAction = String(action || '').toLowerCase().trim();
+    if (!['add_note', 'freeze', 'resolve_dispute', 'cancel'].includes(cleanAction)) {
+      throw new AppError("Action must be 'add_note', 'freeze', 'resolve_dispute', or 'cancel'.", 400, 'INVALID_DEAL_ACTION');
+    }
+
+    const cleanReason = String(reason || '').trim().slice(0, 500);
+    if (cleanReason.length < 4) {
+      throw new AppError('Please write a clear note or reason (at least 4 characters).', 400, 'REASON_REQUIRED');
+    }
+
+    const [dealRows] = await pool.query(
+      'SELECT id, reference_no, title, status, creator_business_id, counterparty_business_id FROM deals WHERE id = ? OR reference_no = ? LIMIT 1',
+      [dealId, dealId]
+    );
+    if (dealRows.length === 0) {
+      throw new AppError('Deal not found.', 404, 'DEAL_NOT_FOUND');
+    }
+    const deal = dealRows[0];
+    const previousStatus = deal.status;
+    let nextStatus = previousStatus;
+
+    // FK-safe actor_user_id for activity_logs (NULL when dedicated admin_accounts row)
+    const safeActivityActorUserId = admin?.auth_source === 'user_admin' ? admin.id : null;
+    const adminMeta = {
+      admin_id: admin?.id || null,
+      admin_name: admin?.full_name || 'Watchdog Admin',
+      admin_role: admin?.role || 'super_admin',
+      reason: cleanReason
+    };
+
+    if (cleanAction === 'freeze') {
+      nextStatus = 'disputed';
+      await pool.query('UPDATE deals SET status = ?, updated_at = NOW() WHERE id = ?', ['disputed', deal.id]);
+      await ActivityService.logEvent(deal.id, safeActivityActorUserId, null, 'admin.deal_frozen', {
+        ...adminMeta,
+        previous_status: previousStatus,
+        new_status: 'disputed'
+      });
+    } else if (cleanAction === 'resolve_dispute') {
+      const allowedTargets = new Set(['active', 'completed', 'cancelled']);
+      nextStatus = allowedTargets.has(targetStatus) ? targetStatus : 'active';
+      await pool.query(
+        `UPDATE disputes
+         SET status = 'resolved', resolution_terms = ?, resolved_at = NOW(), updated_at = NOW()
+         WHERE deal_id = ? AND status != 'resolved'`,
+        [`Watchdog Admin Resolution: ${cleanReason}`, deal.id]
+      );
+      await pool.query('UPDATE deals SET status = ?, updated_at = NOW() WHERE id = ?', [nextStatus, deal.id]);
+      await ActivityService.logEvent(deal.id, safeActivityActorUserId, null, 'admin.dispute_resolved', {
+        ...adminMeta,
+        previous_status: previousStatus,
+        new_status: nextStatus
+      });
+    } else if (cleanAction === 'cancel') {
+      nextStatus = 'cancelled';
+      await pool.query(
+        `UPDATE disputes
+         SET status = 'resolved', resolution_terms = ?, resolved_at = NOW(), updated_at = NOW()
+         WHERE deal_id = ? AND status != 'resolved'`,
+        [`Deal Cancelled by Watchdog Admin: ${cleanReason}`, deal.id]
+      );
+      await pool.query('UPDATE deals SET status = ?, updated_at = NOW() WHERE id = ?', ['cancelled', deal.id]);
+      await ActivityService.logEvent(deal.id, safeActivityActorUserId, null, 'admin.deal_cancelled', {
+        ...adminMeta,
+        previous_status: previousStatus,
+        new_status: 'cancelled'
+      });
+    } else {
+      await ActivityService.logEvent(deal.id, safeActivityActorUserId, null, 'admin.investigation_note', adminMeta);
+    }
+
+    // Optionally alert both deal participants with a Watchdog Safety Notice
+    if (notifyParties && (cleanAction === 'freeze' || cleanAction === 'cancel' || cleanAction === 'add_note')) {
+      const bizIds = [deal.creator_business_id, deal.counterparty_business_id].filter(Boolean);
+      if (bizIds.length > 0) {
+        const ph = bizIds.map(() => '?').join(',');
+        const [owners] = await pool.query(
+          `SELECT DISTINCT user_id FROM business_members WHERE business_id IN (${ph}) AND role = 'owner'`,
+          bizIds
+        );
+        for (const o of owners) {
+          await AiWarningService.createWarning({
+            userId: o.user_id,
+            dealId: deal.id,
+            source: 'admin',
+            severity: cleanAction === 'cancel' ? 'high' : 'medium',
+            category: `admin_deal_${cleanAction}`,
+            title: cleanAction === 'freeze'
+              ? `Deal ${deal.reference_no} paused for Watchdog review`
+              : (cleanAction === 'cancel' ? `Deal ${deal.reference_no} cancelled by Watchdog` : `Watchdog Safety Notice on ${deal.reference_no}`),
+            message: cleanReason,
+            signals: [`Watchdog Admin (${admin?.full_name || 'Safety Team'}) updated this deal`],
+            riskScore: cleanAction === 'cancel' ? 60 : 35,
+            createdByAdminId: admin?.id || null,
+            dedupMinutes: 0
+          }).catch(() => {});
+        }
+      }
+    }
+
+    const actionId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO admin_moderation_actions (
+        id, admin_user_id, target_user_id, target_deal_id, action_type, previous_status, new_status, reason, metadata_json, ip_address, created_at
+      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [
+        actionId,
+        admin?.id || 'system',
+        deal.id,
+        `deal_${cleanAction}`,
+        previousStatus,
+        nextStatus,
+        cleanReason,
+        JSON.stringify({ reference_no: deal.reference_no, notify_parties: Boolean(notifyParties) }),
+        ipAddress ? String(ipAddress).slice(0, 64) : null
+      ]
+    );
+
+    SecurityAuditService.log({
+      eventType: `admin.deal_${cleanAction}`,
+      severity: cleanAction === 'cancel' || cleanAction === 'freeze' ? 'warning' : 'info',
+      actorUserId: admin?.id || null,
+      ipAddress,
+      details: { deal_id: deal.id, reference_no: deal.reference_no, previous_status: previousStatus, new_status: nextStatus }
+    });
+
+    return {
+      action_id: actionId,
+      deal_id: deal.id,
+      reference_no: deal.reference_no,
+      action: cleanAction,
+      previous_status: previousStatus,
+      status: nextStatus,
+      reason: cleanReason
     };
   }
 

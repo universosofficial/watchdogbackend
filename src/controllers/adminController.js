@@ -1,7 +1,11 @@
+import pool from '../config/db.js';
 import AdminService from '../services/adminService.js';
 import AdminAuthService, { setAdminAuthCookie, clearAdminAuthCookie } from '../services/adminAuthService.js';
 import AiWarningService from '../services/aiWarningService.js';
-import { sendSuccess } from '../utils/response.js';
+import storageService from '../services/storageService.js';
+import SecurityAuditService from '../services/securityAuditService.js';
+import { detectMagicMime } from '../utils/fileSecurity.js';
+import { sendSuccess, sendError } from '../utils/response.js';
 
 export async function adminLogin(req, res, next) {
   try {
@@ -225,8 +229,82 @@ export async function reviewAdminWarning(req, res, next) {
 
 export async function listAdminDeals(req, res, next) {
   try {
-    const { status = 'all', search = '', limit = 50 } = req.query;
-    const data = await AdminService.listDealsOversight({ status, search, limit });
+    const { status = 'all', search = '', has_warnings, limit = 50 } = req.query;
+    const data = await AdminService.listDealsOversight({
+      status,
+      search,
+      hasWarnings: has_warnings === 'true',
+      limit
+    });
+    return sendSuccess(res, data);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function getAdminDealInvestigation(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const data = await AdminService.getDealInvestigationDossier(dealId);
+    return sendSuccess(res, data);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function streamAdminDealEvidence(req, res, next) {
+  try {
+    const { dealId, evidenceId } = req.params;
+    const [rows] = await pool.query(
+      'SELECT id, deal_id, file_path, file_name, mime_type FROM evidence_records WHERE id = ? AND deal_id = ? LIMIT 1',
+      [evidenceId, dealId]
+    );
+    if (rows.length === 0) {
+      return sendError(res, 'Evidence file not found on this deal.', 'EVIDENCE_NOT_FOUND', 404);
+    }
+
+    const record = rows[0];
+    const buffer = await storageService.getFileBuffer(record.file_path);
+    if (!buffer || buffer.length === 0) {
+      return sendError(res, 'Could not load evidence file from storage.', 'EVIDENCE_UNAVAILABLE', 404);
+    }
+
+    const detectedMime = detectMagicMime(buffer) || record.mime_type || 'application/octet-stream';
+    const isSafeInline = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(detectedMime);
+    const safeName = String(record.file_name || `evidence_${evidenceId.slice(0, 8)}`).replace(/["\r\n\\]/g, '_');
+
+    SecurityAuditService.logFromReq(req, {
+      eventType: 'admin.deal_evidence_viewed',
+      severity: 'info',
+      details: { deal_id: dealId, evidence_id: evidenceId, file_name: safeName }
+    });
+
+    res.setHeader('Content-Type', detectedMime);
+    res.setHeader('Content-Disposition', `${isSafeInline ? 'inline' : 'attachment'}; filename="${safeName}"`);
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    return res.send(buffer);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function performAdminDealAction(req, res, next) {
+  try {
+    const { dealId } = req.params;
+    const { action, reason, target_status, notify_parties } = req.body;
+    const data = await AdminService.performDealInvestigationAction({
+      admin: req.admin,
+      dealId,
+      action,
+      reason,
+      targetStatus: target_status,
+      notifyParties: Boolean(notify_parties),
+      ipAddress: req.ip || null
+    });
     return sendSuccess(res, data);
   } catch (error) {
     next(error);
