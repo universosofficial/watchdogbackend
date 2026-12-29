@@ -6,6 +6,7 @@
  * proof; seller confirms receipt) for permanent timeline accountability.
  */
 import PaymentService from '../services/paymentService.js';
+import LocationService from '../services/locationService.js';
 import { sendSuccess } from '../utils/response.js';
 
 export async function recordPayment(req, res, next) {
@@ -73,6 +74,8 @@ export async function recordPayment(req, res, next) {
       recipientBusinessId: recipient_business_id
     });
 
+    await LocationService.captureOptionalMilestoneFromBody(req, { dealId, eventType: 'payment_recorded' });
+
     return sendSuccess(res, result, 201);
   } catch (error) {
     next(error);
@@ -92,6 +95,8 @@ export async function updatePaymentStatus(req, res, next) {
       status,
       attestationStatement: attestation_statement || confirmation_notes || null
     });
+
+    await LocationService.captureOptionalMilestoneFromBody(req, { dealId, eventType: 'payment_confirmed' });
 
     return sendSuccess(res, result);
   } catch (error) {

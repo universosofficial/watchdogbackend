@@ -2,6 +2,7 @@ import DealService from '../services/dealService.js';
 import ActivityService from '../services/activityService.js';
 import SmsService from '../services/integrations/smsService.js';
 import AiWarningService from '../services/aiWarningService.js';
+import LocationService from '../services/locationService.js';
 import { sendSuccess, sendError } from '../utils/response.js';
 
 /**
@@ -184,6 +185,9 @@ export async function acceptDeal(req, res, next) {
       ipAddress,
       userAgent
     });
+
+    // Optional non-blocking device location record on deal acceptance
+    await LocationService.captureOptionalMilestoneFromBody(req, { dealId, eventType: 'deal_accept' });
 
     return sendSuccess(res, result);
   } catch (error) {

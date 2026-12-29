@@ -6,6 +6,7 @@ import { AppError } from '../utils/response.js';
 import { isUserPlatformAdmin } from '../middleware/auth.js';
 import SmsService from './integrations/smsService.js';
 import SecurityAuditService from './securityAuditService.js';
+import LocationService from './locationService.js';
 
 const BCRYPT_ROUNDS = parseInt(process.env.BCRYPT_ROUNDS || '10', 10);
 const MAX_ADMIN_FAILED_LOGINS = 5;
@@ -72,10 +73,27 @@ export class AdminAuthService {
    *  1. Dedicated admin_accounts (email + password)
    *  2. Platform Admin users (phone or email + password) marked is_platform_admin=1 or in KYC_ADMIN_PHONES/EMAILS
    */
-  static async login({ identifier, password, ipAddress = null, userAgent = null }) {
+  static async login({ identifier, password, location = null, ipAddress = null, userAgent = null }) {
     const rawId = String(identifier || '').trim();
     if (!rawId || !password) {
       throw new AppError('Please enter your admin email or phone and password.', 400, 'MISSING_CREDENTIALS');
+    }
+
+    // Strict Admin Security Policy: Location permission is required before any admin sign-in
+    const locCheck = LocationService.validateCoordinates(location);
+    if (!locCheck.valid) {
+      SecurityAuditService.log({
+        eventType: 'admin.login_blocked_no_location',
+        severity: 'warning',
+        ipAddress,
+        userAgent,
+        details: { reason: locCheck.reason }
+      });
+      throw new AppError(
+        'Location permission is required before signing in to the Watchdog Admin Console. Please allow location access and try again.',
+        400,
+        'ADMIN_LOCATION_REQUIRED'
+      );
     }
 
     await this.ensureBootstrapAdmin().catch(() => {});
@@ -150,6 +168,19 @@ export class AdminAuthService {
           [acct.id]
         );
 
+        const locSaved = await LocationService.recordAdminLocation({
+          adminId: acct.id,
+          authSource: 'admin_account',
+          eventType: 'admin_login',
+          location: locCheck,
+          ipAddress
+        }).catch(() => ({
+          latitude: locCheck.latitude,
+          longitude: locCheck.longitude,
+          accuracy_meters: locCheck.accuracy_meters,
+          location_label: `${locCheck.latitude.toFixed(4)}, ${locCheck.longitude.toFixed(4)}`
+        }));
+
         const token = signToken({
           userId: acct.id,
           adminId: acct.id,
@@ -165,7 +196,13 @@ export class AdminAuthService {
           actorUserId: acct.id,
           ipAddress,
           userAgent,
-          details: { auth_source: 'admin_account', role: acct.role }
+          details: {
+            auth_source: 'admin_account',
+            role: acct.role,
+            location_label: locSaved.location_label,
+            latitude: locSaved.latitude,
+            longitude: locSaved.longitude
+          }
         });
 
         return {
@@ -177,7 +214,10 @@ export class AdminAuthService {
             role: acct.role,
             auth_source: 'admin_account',
             is_platform_admin: true,
-            last_login_at: new Date().toISOString()
+            last_login_at: new Date().toISOString(),
+            last_login_latitude: locSaved.latitude,
+            last_login_longitude: locSaved.longitude,
+            last_login_location_label: locSaved.location_label
           },
           token
         };
@@ -270,6 +310,19 @@ export class AdminAuthService {
       await pool.query('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?', [user.id]).catch(() => {});
     }
 
+    const userLocSaved = await LocationService.recordAdminLocation({
+      adminId: user.id,
+      authSource: 'user_admin',
+      eventType: 'admin_login',
+      location: locCheck,
+      ipAddress
+    }).catch(() => ({
+      latitude: locCheck.latitude,
+      longitude: locCheck.longitude,
+      accuracy_meters: locCheck.accuracy_meters,
+      location_label: `${locCheck.latitude.toFixed(4)}, ${locCheck.longitude.toFixed(4)}`
+    }));
+
     const token = signToken({
       userId: user.id,
       adminId: user.id,
@@ -285,7 +338,12 @@ export class AdminAuthService {
       actorUserId: user.id,
       ipAddress,
       userAgent,
-      details: { auth_source: 'user_admin' }
+      details: {
+        auth_source: 'user_admin',
+        location_label: userLocSaved.location_label,
+        latitude: userLocSaved.latitude,
+        longitude: userLocSaved.longitude
+      }
     });
 
     const cleanEmail = (typeof user.email === 'string' && !/@phone\.digitalwatchdog\.ng$/i.test(user.email))
@@ -301,7 +359,10 @@ export class AdminAuthService {
         role: 'super_admin',
         auth_source: 'user_admin',
         is_platform_admin: true,
-        last_login_at: new Date().toISOString()
+        last_login_at: new Date().toISOString(),
+        last_login_latitude: userLocSaved.latitude,
+        last_login_longitude: userLocSaved.longitude,
+        last_login_location_label: userLocSaved.location_label
       },
       token
     };
@@ -384,7 +445,9 @@ export class AdminAuthService {
   static async listAdminAccounts() {
     await this.ensureBootstrapAdmin().catch(() => {});
     const [rows] = await pool.query(
-      `SELECT id, email, full_name, role, is_active, last_login_at, created_at
+      `SELECT id, email, full_name, role, is_active, last_login_at,
+              last_login_latitude, last_login_longitude, last_login_location_accuracy, last_login_location_label,
+              created_at
        FROM admin_accounts
        ORDER BY created_at DESC`
     );

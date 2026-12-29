@@ -1,4 +1,5 @@
 import DeliveryService from '../services/deliveryService.js';
+import LocationService from '../services/locationService.js';
 import { sendSuccess } from '../utils/response.js';
 
 export async function recordDelivery(req, res, next) {
@@ -33,6 +34,8 @@ export async function recordDelivery(req, res, next) {
       notes: combinedNotes
     });
 
+    await LocationService.captureOptionalMilestoneFromBody(req, { dealId, eventType: 'delivery_recorded' });
+
     return sendSuccess(res, result, 201);
   } catch (error) {
     next(error);
@@ -52,6 +55,8 @@ export async function updateDeliveryStatus(req, res, next) {
       status,
       notes: discrepancy_notes || notes
     });
+
+    await LocationService.captureOptionalMilestoneFromBody(req, { dealId, eventType: 'delivery_confirmed' });
 
     return sendSuccess(res, result);
   } catch (error) {

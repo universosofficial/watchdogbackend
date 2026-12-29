@@ -19,6 +19,7 @@ import {
   exportUserData,
   getUserConsents,
   withdrawUserConsent,
+  saveUserLocation,
   getUserWarnings,
   acknowledgeUserWarning,
   logout
@@ -53,6 +54,7 @@ router.post('/change-password', authenticate, authRateLimiter, changePassword);
 router.get('/data-export', authenticate, exportUserData);
 router.get('/consents', authenticate, getUserConsents);
 router.post('/consents/withdraw', authenticate, withdrawUserConsent);
+router.post('/location', authenticate, saveUserLocation);
 router.get('/warnings', authenticate, getUserWarnings);
 router.post('/warnings/:warningId/acknowledge', authenticate, acknowledgeUserWarning);
 router.post('/delete-account', authenticate, authRateLimiter, deleteAccount);

@@ -178,6 +178,9 @@ export class AdminService {
          u.restriction_expires_at,
          u.warning_count,
          u.risk_score,
+         u.last_location_label,
+         u.last_location_at,
+         u.location_permission_status,
          u.created_at,
          u.updated_at,
          (u.id_document_url IS NOT NULL) AS has_id_document,
@@ -228,7 +231,9 @@ export class AdminService {
          is_id_verified, id_type, id_number, id_status, id_verified_at, id_review_notes, id_reviewed_at,
          verification_method, kyc_tier, is_platform_admin, is_active,
          moderation_status, moderation_reason, moderated_by, moderated_at, restriction_expires_at,
-         warning_count, risk_score, failed_login_attempts, locked_until, created_at, updated_at,
+         warning_count, risk_score, failed_login_attempts, locked_until,
+         last_latitude, last_longitude, last_location_accuracy, last_location_label, last_location_at, location_permission_status,
+         created_at, updated_at,
          (id_document_url IS NOT NULL) AS has_id_document
        FROM users
        WHERE id = ?`,
@@ -313,6 +318,18 @@ export class AdminService {
       [userId]
     ).catch(() => [[]]);
 
+    const [locationHistory] = await pool.query(
+      `SELECT l.id, l.deal_id, l.event_type, l.permission_status,
+              l.latitude, l.longitude, l.accuracy_meters, l.location_label, l.ip_address, l.created_at,
+              d.reference_no AS deal_ref, d.title AS deal_title
+       FROM user_location_logs l
+       LEFT JOIN deals d ON d.id = l.deal_id
+       WHERE l.actor_type = 'user' AND l.actor_id = ?
+       ORDER BY l.created_at DESC
+       LIMIT 12`,
+      [userId]
+    ).catch(() => [[]]);
+
     const aiRiskBriefing = await AiWarningService.evaluateUserRiskProfile(userId);
 
     return {
@@ -342,7 +359,8 @@ export class AdminService {
         metadata: typeof m.metadata_json === 'string' ? JSON.parse(m.metadata_json || '{}') : (m.metadata_json || {})
       })),
       id_verification_logs: idLogs,
-      bank_verification_logs: bankLogs
+      bank_verification_logs: bankLogs,
+      location_history: locationHistory
     };
   }
 
@@ -810,7 +828,9 @@ export class AdminService {
       const [rows] = await pool.query(
         `SELECT u.id, u.full_name, u.phone, u.email, u.id_type, u.id_number, u.id_status,
                 u.is_biometric_verified, u.biometric_confidence, u.moderation_status,
-                u.moderation_reason, u.warning_count, u.risk_score, u.created_at
+                u.moderation_reason, u.warning_count, u.risk_score,
+                u.last_latitude, u.last_longitude, u.last_location_label, u.last_location_at, u.location_permission_status,
+                u.created_at
          FROM business_members bm
          INNER JOIN users u ON u.id = bm.user_id
          WHERE bm.business_id = ?
@@ -943,11 +963,24 @@ export class AdminService {
       [dealId]
     );
 
-    // Cryptographic audit chain check + chronological timeline
-    const [auditChain, timeline] = await Promise.all([
+    // Cryptographic audit chain check + chronological timeline + deal location logs
+    const [auditChain, timeline, locationLogsRes] = await Promise.all([
       ActivityService.verifyAuditChain(dealId).catch(() => ({ is_valid: true, total_logs: 0 })),
-      ActivityService.getDealTimeline(dealId).catch(() => [])
+      ActivityService.getDealTimeline(dealId).catch(() => []),
+      pool.query(
+        `SELECT l.id, l.actor_type, l.actor_id, l.event_type, l.permission_status,
+                l.latitude, l.longitude, l.accuracy_meters, l.location_label, l.ip_address, l.created_at,
+                COALESCE(u.full_name, adm.full_name, 'User') AS actor_name
+         FROM user_location_logs l
+         LEFT JOIN users u ON l.actor_type = 'user' AND u.id = l.actor_id
+         LEFT JOIN admin_accounts adm ON l.actor_type = 'admin' AND adm.id = l.actor_id
+         WHERE l.deal_id = ?
+         ORDER BY l.created_at DESC
+         LIMIT 30`,
+        [dealId]
+      ).catch(() => [[]])
     ]);
+    const locationLogs = locationLogsRes[0] || [];
 
     return {
       deal: {
@@ -1017,6 +1050,7 @@ export class AdminService {
         total_logs: Number(auditChain?.totalVerified ?? timeline.length)
       },
       timeline,
+      location_logs: locationLogs,
       admin_actions: adminActions.map(a => ({
         ...a,
         metadata: typeof a.metadata_json === 'string' ? JSON.parse(a.metadata_json || '{}') : (a.metadata_json || {})

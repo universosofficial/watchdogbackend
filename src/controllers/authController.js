@@ -9,6 +9,7 @@ import TrustRadarService from '../services/trustRadarService.js';
 import NdpaService, { CURRENT_POLICY_VERSION } from '../services/ndpaService.js';
 import SecurityAuditService from '../services/securityAuditService.js';
 import AiWarningService from '../services/aiWarningService.js';
+import LocationService from '../services/locationService.js';
 import { isUserPlatformAdmin } from '../middleware/auth.js';
 import { storageService } from '../services/storageService.js';
 import { assertValidFileSignature } from '../utils/fileSecurity.js';
@@ -416,7 +417,8 @@ export async function loginPhone(req, res) {
               id_type, id_number, id_status, id_verified_at, id_review_notes,
               nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
               is_platform_admin, moderation_status, moderation_reason, restriction_expires_at,
-              warning_count, risk_score, country_code, default_currency, active_persona, is_id_verified 
+              warning_count, risk_score, country_code, default_currency, active_persona, is_id_verified,
+              location_permission_status, last_location_label, last_location_at
        FROM users WHERE phone = ?`,
       [normalizedPhone]
     );
@@ -542,6 +544,26 @@ export async function loginPhone(req, res) {
     const isIdVerified = Boolean(user.id_status === 'verified' || user.is_id_verified || defaultBusiness?.id_status === 'verified');
     const isVerified = isBiometricVerified && (isIdVerified || isBankVerified);
 
+    // Optional non-blocking location snapshot if client sent one during login
+    let locStatus = user.location_permission_status || 'unknown';
+    let locLabel = user.last_location_label || null;
+    let locAt = user.last_location_at || null;
+    if (req.body?.location && typeof req.body.location === 'object') {
+      const locRes = await LocationService.recordUserLocation({
+        userId: user.id,
+        eventType: 'user_login',
+        permissionStatus: req.body.location.permission_status === 'denied' ? 'denied' : 'granted',
+        location: req.body.location,
+        ipAddress: req.ip || null,
+        userAgent: req.headers['user-agent'] || null
+      }).catch(() => null);
+      if (locRes?.recorded) {
+        locStatus = locRes.permission_status;
+        if (locRes.location_label) locLabel = locRes.location_label;
+        if (locRes.recorded_at) locAt = locRes.recorded_at;
+      }
+    }
+
     const activeWarnings = await AiWarningService.getActiveWarningsForUser(user.id).catch(() => []);
 
     setAuthCookie(res, token);
@@ -570,6 +592,9 @@ export async function loginPhone(req, res) {
         restriction_expires_at: user.restriction_expires_at || null,
         warning_count: Number(user.warning_count || 0),
         risk_score: Number(user.risk_score || 0),
+        location_permission_status: locStatus,
+        last_location_label: locLabel,
+        last_location_at: locAt,
         kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
       active_warnings: activeWarnings,
@@ -619,7 +644,8 @@ export async function login(req, res) {
       `SELECT id, email, password_hash, full_name, avatar_url, account_type, phone, 
               phone_verified_at, nin_hash, kyc_tier, is_active, token_version, failed_login_attempts, locked_until,
               is_platform_admin, moderation_status, moderation_reason, restriction_expires_at,
-              warning_count, risk_score, country_code, default_currency, active_persona, is_id_verified 
+              warning_count, risk_score, country_code, default_currency, active_persona, is_id_verified,
+              location_permission_status, last_location_label, last_location_at
        FROM users WHERE email = ?`,
       [normalizedEmail]
     );
@@ -700,6 +726,25 @@ export async function login(req, res) {
       tv: Number(user.token_version || 1)
     });
 
+    let emailLocStatus = user.location_permission_status || 'unknown';
+    let emailLocLabel = user.last_location_label || null;
+    let emailLocAt = user.last_location_at || null;
+    if (req.body?.location && typeof req.body.location === 'object') {
+      const locRes = await LocationService.recordUserLocation({
+        userId: user.id,
+        eventType: 'user_login',
+        permissionStatus: req.body.location.permission_status === 'denied' ? 'denied' : 'granted',
+        location: req.body.location,
+        ipAddress: req.ip || null,
+        userAgent: req.headers['user-agent'] || null
+      }).catch(() => null);
+      if (locRes?.recorded) {
+        emailLocStatus = locRes.permission_status;
+        if (locRes.location_label) emailLocLabel = locRes.location_label;
+        if (locRes.recorded_at) emailLocAt = locRes.recorded_at;
+      }
+    }
+
     const activeWarnings = await AiWarningService.getActiveWarningsForUser(user.id).catch(() => []);
 
     setAuthCookie(res, token);
@@ -723,6 +768,9 @@ export async function login(req, res) {
         restriction_expires_at: user.restriction_expires_at || null,
         warning_count: Number(user.warning_count || 0),
         risk_score: Number(user.risk_score || 0),
+        location_permission_status: emailLocStatus,
+        last_location_label: emailLocLabel,
+        last_location_at: emailLocAt,
         kyc_tier: user.kyc_tier || 'tier_1'
       },
       active_warnings: activeWarnings,
@@ -933,7 +981,9 @@ export async function getCurrentUser(req, res) {
               id_type, id_number, id_status, id_verified_at, id_review_notes,
               nin_hash, kyc_tier, is_platform_admin,
               moderation_status, moderation_reason, restriction_expires_at,
-              warning_count, risk_score, created_at 
+              warning_count, risk_score,
+              location_permission_status, last_location_label, last_location_at,
+              created_at 
        FROM users WHERE id = ?`,
       [userId]
     );
@@ -1015,6 +1065,9 @@ export async function getCurrentUser(req, res) {
         restriction_expires_at: user.restriction_expires_at || null,
         warning_count: Number(user.warning_count || 0),
         risk_score: Number(user.risk_score || 0),
+        location_permission_status: user.location_permission_status || 'unknown',
+        last_location_label: user.last_location_label || null,
+        last_location_at: user.last_location_at || null,
         kyc_tier: isVerified ? 'tier_3' : (isBiometricVerified || isIdVerified || isBankVerified ? 'tier_2' : 'tier_1')
       },
       active_warnings: activeWarnings,
@@ -1575,6 +1628,12 @@ export async function deleteAccount(req, res) {
            biometric_reference = NULL,
            biometric_baseline_path = NULL,
            biometric_consent_at = NULL,
+           last_latitude = NULL,
+           last_longitude = NULL,
+           last_location_accuracy = NULL,
+           last_location_label = NULL,
+           last_location_at = NULL,
+           location_permission_status = 'denied',
            updated_at = NOW() 
        WHERE id = ?`,
       [timestamp, timestamp, userId]
@@ -1606,9 +1665,10 @@ export async function deleteAccount(req, res) {
       );
     }
 
-    // Purge transient verification & OTP logs for this user
+    // Purge transient verification, personal login location, & OTP logs for this user
     await pool.query('DELETE FROM dojah_audit_logs WHERE user_id = ?', [userId]).catch(() => {});
     await pool.query('DELETE FROM bank_verification_logs WHERE user_id = ?', [userId]).catch(() => {});
+    await pool.query("DELETE FROM user_location_logs WHERE actor_type = 'user' AND actor_id = ? AND deal_id IS NULL", [userId]).catch(() => {});
     if (userRow.phone) {
       await pool.query('DELETE FROM otp_verifications WHERE phone = ?', [userRow.phone]).catch(() => {});
     }
@@ -1662,7 +1722,7 @@ export async function withdrawUserConsent(req, res) {
   try {
     const { consent_type } = req.body;
     if (!consent_type) {
-      return sendError(res, "Field 'consent_type' is required ('biometric_liveness' or 'government_id').", 'MISSING_CONSENT_TYPE', 400);
+      return sendError(res, "Field 'consent_type' is required ('biometric_liveness', 'government_id', or 'device_location').", 'MISSING_CONSENT_TYPE', 400);
     }
     const result = await NdpaService.withdrawConsent({
       userId: req.userId,
@@ -1679,6 +1739,52 @@ export async function withdrawUserConsent(req, res) {
   } catch (err) {
     console.error('[WithdrawConsent Error]:', err);
     return sendError(res, err.message || 'Failed withdrawing consent', err.code || 'INTERNAL_ERROR', err.statusCode || err.status || 500);
+  }
+}
+
+/**
+ * POST /api/v1/auth/location
+ * Optional user device location check (login or deal milestone).
+ * Accepts 'granted' with coordinates OR 'denied' so users who decline continue freely.
+ */
+export async function saveUserLocation(req, res) {
+  try {
+    const {
+      permission_status = 'granted',
+      event_type = 'user_login',
+      deal_id = null,
+      location = null,
+      latitude,
+      longitude,
+      accuracy_meters
+    } = req.body || {};
+
+    const cleanStatus = permission_status === 'denied' ? 'denied' : 'granted';
+    const coords = location && typeof location === 'object'
+      ? location
+      : (latitude !== undefined || longitude !== undefined ? { latitude, longitude, accuracy_meters } : null);
+
+    if (cleanStatus === 'granted') {
+      const check = LocationService.validateCoordinates(coords);
+      if (!check.valid) {
+        return sendError(res, check.reason, 'INVALID_LOCATION', 400);
+      }
+    }
+
+    const result = await LocationService.recordUserLocation({
+      userId: req.userId,
+      dealId: deal_id || null,
+      eventType: event_type || 'user_login',
+      permissionStatus: cleanStatus,
+      location: coords,
+      ipAddress: req.ip || null,
+      userAgent: req.headers['user-agent'] || null
+    });
+
+    return sendSuccess(res, result, 200);
+  } catch (err) {
+    console.error('[SaveUserLocation Error]:', err);
+    return sendError(res, 'Could not save location check right now.', 'LOCATION_SAVE_FAILED', 500);
   }
 }
 

@@ -90,14 +90,14 @@ export class NdpaService {
   }
 
   /**
-   * NDPA Section 26(4): Self-service withdrawal of biometric or government-ID consent.
+   * NDPA Section 26(4): Self-service withdrawal of biometric, government-ID, or device-location consent.
    * Actively deletes sensitive artifacts from cloud/local storage and updates user & business verification state.
    */
   static async withdrawConsent({ userId, consentType, ipAddress = null, userAgent = null }) {
-    const withdrawable = new Set(['biometric_liveness', 'government_id']);
+    const withdrawable = new Set(['biometric_liveness', 'government_id', 'device_location']);
     if (!withdrawable.has(consentType)) {
       throw new AppError(
-        "Only 'biometric_liveness' or 'government_id' verification consents can be withdrawn here. To withdraw core service terms, use Account Deactivation.",
+        "Only 'biometric_liveness', 'government_id', or 'device_location' consents can be withdrawn here. To withdraw core service terms, use Account Deactivation.",
         400,
         'INVALID_CONSENT_TYPE'
       );
@@ -191,6 +191,25 @@ export class NdpaService {
          WHERE id IN (SELECT business_id FROM business_members WHERE user_id = ? AND role = 'owner')`,
         [userId]
       );
+    } else if (consentType === 'device_location') {
+      await pool.query(
+        `UPDATE users
+         SET last_latitude = NULL,
+             last_longitude = NULL,
+             last_location_accuracy = NULL,
+             last_location_label = NULL,
+             last_location_at = NULL,
+             location_permission_status = 'denied',
+             updated_at = NOW()
+         WHERE id = ?`,
+        [userId]
+      );
+
+      // Erase personal non-deal login location history while keeping deal milestone evidence intact
+      await pool.query(
+        `DELETE FROM user_location_logs WHERE actor_type = 'user' AND actor_id = ? AND deal_id IS NULL`,
+        [userId]
+      ).catch(() => {});
     }
 
     await this.recordConsent({
@@ -209,11 +228,18 @@ export class NdpaService {
       ipAddress
     });
 
+    const withdrawnLabel =
+      consentType === 'biometric_liveness'
+        ? 'face check'
+        : consentType === 'government_id'
+          ? 'Government ID'
+          : 'saved device location';
+
     return {
       consent_type: consentType,
       status: 'withdrawn',
       deleted_files: deletedFiles,
-      message: `Your ${consentType === 'biometric_liveness' ? 'face check' : 'Government ID'} has been removed and deleted from Watchdog.`
+      message: `Your ${withdrawnLabel} has been turned off and cleared from Watchdog.`
     };
   }
 }

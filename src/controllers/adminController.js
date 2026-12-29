@@ -11,9 +11,11 @@ export async function adminLogin(req, res, next) {
   try {
     const identifier = req.body?.identifier || req.body?.email || req.body?.phone;
     const password = req.body?.password;
+    const location = req.body?.location || null;
     const result = await AdminAuthService.login({
       identifier,
       password,
+      location,
       ipAddress: req.ip || null,
       userAgent: req.headers['user-agent'] || null
     });

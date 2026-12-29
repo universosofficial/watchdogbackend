@@ -209,7 +209,9 @@ export async function authenticateAdmin(req, res, next) {
 
     if (decoded.authSource === 'admin_account') {
       const [rows] = await pool.query(
-        'SELECT id, email, full_name, role, is_active, token_version, last_login_at FROM admin_accounts WHERE id = ?',
+        `SELECT id, email, full_name, role, is_active, token_version, last_login_at,
+                last_login_latitude, last_login_longitude, last_login_location_label
+         FROM admin_accounts WHERE id = ?`,
         [decoded.adminId || decoded.userId]
       );
       if (rows.length === 0 || !rows[0].is_active) {
@@ -227,7 +229,10 @@ export async function authenticateAdmin(req, res, next) {
         role: rows[0].role,
         auth_source: 'admin_account',
         is_platform_admin: true,
-        last_login_at: rows[0].last_login_at
+        last_login_at: rows[0].last_login_at,
+        last_login_latitude: rows[0].last_login_latitude,
+        last_login_longitude: rows[0].last_login_longitude,
+        last_login_location_label: rows[0].last_login_location_label
       };
       req.user = req.admin;
       req.userId = rows[0].id;
@@ -237,7 +242,8 @@ export async function authenticateAdmin(req, res, next) {
 
     // Platform Admin from users table (logged in via /api/v1/admin/auth/login)
     const [users] = await pool.query(
-      `SELECT id, email, full_name, phone, is_active, is_platform_admin, moderation_status, token_version
+      `SELECT id, email, full_name, phone, is_active, is_platform_admin, moderation_status, token_version,
+              last_latitude, last_longitude, last_location_label
        FROM users WHERE id = ?`,
       [decoded.adminId || decoded.userId]
     );
@@ -262,7 +268,10 @@ export async function authenticateAdmin(req, res, next) {
       full_name: users[0].full_name,
       role: 'super_admin',
       auth_source: 'user_admin',
-      is_platform_admin: true
+      is_platform_admin: true,
+      last_login_latitude: users[0].last_latitude,
+      last_login_longitude: users[0].last_longitude,
+      last_login_location_label: users[0].last_location_label
     };
     req.user = { ...users[0], is_platform_admin: true };
     req.userId = users[0].id;
